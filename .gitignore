@@ -13,3 +13,6 @@ wheels/
 .env
 data/
 .cache*
+
+AGENTS.md
+conv.txt

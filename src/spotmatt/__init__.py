@@ -1,2 +1,2 @@
-def main() -> None:
-    print("Hello from spotmatt!")
+__version__ = "1.0.0"
+__all__ = [__version__]
