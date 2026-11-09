@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="fr">
+	<head>
+		<meta charset="utf-8" />
+		<title>SpotMatt Studio — Explorateur Musical</title>
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+		<meta name="description" content="Explorateur de graphe collaboratif musical au 1er & 2e degré" />
+		<meta name="theme-color" content="#080507" />
+
+		<!-- PWA & iOS Safari meta tags -->
+		<link rel="manifest" href="/SpotMatt/manifest.webmanifest" />
+		<meta name="apple-mobile-web-app-capable" content="yes" />
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+		<meta name="apple-mobile-web-app-title" content="SpotMatt" />
+		<link rel="apple-touch-icon" href="/SpotMatt/apple-touch-icon.png" />
+		<link rel="icon" type="image/png" href="/SpotMatt/favicon.png" />
+
+		<!-- Google Fonts: Outfit (400, 500, 600, 700, 800) -->
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&display=swap"
+			rel="stylesheet"
+		/>
+
+		<!-- Google Material Icons & Symbols -->
+		<link
+			href="https://fonts.googleapis.com/icon?family=Material+Icons"
+			rel="stylesheet"
+		/>
+		<link
+			href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200"
+			rel="stylesheet"
+		/>
+
+		<script>
+			if ('serviceWorker' in navigator) {
+				window.addEventListener('load', () => {
+					navigator.serviceWorker.register('/SpotMatt/sw.js').catch((err) => {
+						console.log('SW registration error:', err);
+					});
+				});
+			}
+		</script>
+
+		<link href="/SpotMatt/_app/immutable/entry/start.mk3_X3sW.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/entry/payload.DSmR2FwN.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/DclECHGd.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/D-FEIDV7.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/DpRFfuZK.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/CEjjqoWD.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/DHxi1ZKn.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/entry/app.YEv6tNvI.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/nodes/0.x6KjTzS8.js" rel="modulepreload">
+		
+		<link href="/SpotMatt/_app/immutable/assets/0.BTP23ZJ9.css" rel="stylesheet">
+	</head>
+	<body data-sveltekit-preload-data="hover">
+		<div style="display: contents">
+			<script>
+				{
+					__sveltekit_1mmokvs = {
+						base: "/SpotMatt",
+						version: "1794244832827",
+						assets: "/SpotMatt"
+					};
+
+					const element = document.currentScript.parentElement;
+
+					import("/SpotMatt/_app/immutable/entry/start.mk3_X3sW.js").then(async (kit) => {
+						kit.init(__sveltekit_1mmokvs);
+						const app = await import("/SpotMatt/_app/immutable/entry/app.YEv6tNvI.js");
+						kit.start(app, element);
+					});
+				}
+			</script>
+		</div>
+	</body>
+</html>
