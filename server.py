@@ -1,0 +1,433 @@
+"""SpotMatt API Backend (FastAPI).
+
+API légère réutilisant fidèlement la logique de `app.py` et du package `src/spotmatt/`.
+Supporte le fonctionnement Hybride :
+- Mode connecté PC : crawl, recommandations, feedback, création de playlists Spotify.
+- Mode export bundle : génère `spotmatt_bundle.json` pour la PWA iOS autonome.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any, List, Optional
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import pandas as pd
+from pydantic import BaseModel
+import uvicorn
+
+# Injection du chemin `src/` pour les modules internes
+ROOT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT_DIR / "src"))
+
+from spotmatt import config, feedback  # noqa: E402
+from spotmatt.api_cache import RateLimited  # noqa: E402
+from spotmatt.data_loader import AVAILABLE_LANGUAGES, load_custom_api_dataset  # noqa: E402
+from spotmatt.dataset_builder import build_custom_api_dataset  # noqa: E402
+from spotmatt.hybrid_mixer import fuse_and_filter_recommendations  # noqa: E402
+from spotmatt.spotify_client import (  # noqa: E402
+    create_recommendation_playlist,
+    get_known_artists,
+    get_spotify_client,
+    get_user_top_tracks,
+)
+
+app = FastAPI(title="SpotMatt Studio API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.middleware("http")
+async def allow_private_network(request, call_next):
+    """Autorise une page HTTPS publique (GitHub Pages) à appeler ce serveur local (Private Network Access)."""
+    LAST_SEEN["t"] = time.time()
+    response = await call_next(request)
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
+LAST_SEEN = {"t": time.time()}
+
+
+@app.on_event("startup")
+def _start_idle_watchdog() -> None:
+    """Si SPOTMATT_IDLE_EXIT=<secondes> : arrête le serveur quand plus aucune page ne le sollicite."""
+    idle = int(os.getenv("SPOTMATT_IDLE_EXIT", "0") or 0)
+    if idle <= 0:
+        return
+
+    def watch() -> None:
+        import time as _t
+
+        while True:
+            _t.sleep(10)
+            if not STATE["is_crawling"] and _t.time() - LAST_SEEN["t"] > idle:
+                os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# État Global en Mémoire (calqué sur app.py)
+# ---------------------------------------------------------------------------
+STATE: dict[str, Any] = {
+    "df_custom": pd.DataFrame(),
+    "me": {},
+    "user_tracks": [],
+    "known_artists": set(),
+    "loaded": False,
+    "is_crawling": False,
+    "crawl_progress": 0.0,
+    "crawl_status": "Prêt",
+}
+
+crawl_lock = threading.Lock()
+
+
+def fetch_spotify_profile(saved_tracks_limit: int = 100) -> tuple[dict, list[dict], set[str]]:
+    """Charge le profil Spotify ou le cache local `data/profile_cache.json`."""
+    try:
+        sp = get_spotify_client()
+        me = sp.current_user()
+        user_tracks = get_user_top_tracks(
+            sp,
+            limit_per_range=50,
+            include_medium_term=True,
+            saved_tracks_limit=saved_tracks_limit,
+        )
+        known_artists = get_known_artists(sp, top_tracks=user_tracks)
+        config.PROFILE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.PROFILE_CACHE_FILE.write_text(
+            json.dumps(
+                {"me": me, "user_tracks": user_tracks, "known_artists": sorted(known_artists)},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return me, user_tracks, known_artists
+    except Exception:
+        if config.PROFILE_CACHE_FILE.exists():
+            saved = json.loads(config.PROFILE_CACHE_FILE.read_text(encoding="utf-8"))
+            return saved.get("me", {}), saved.get("user_tracks", []), set(saved.get("known_artists", []))
+        return {"display_name": "Mode Hors-Ligne"}, [], set()
+
+
+def ensure_initial_data() -> None:
+    if not STATE["loaded"]:
+        STATE["df_custom"] = load_custom_api_dataset()
+        me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=100)
+        STATE["me"] = me
+        STATE["user_tracks"] = user_tracks
+        STATE["known_artists"] = known_artists
+        STATE["loaded"] = True
+        try:
+            feedback.sync_gist()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Modèles Pydantic pour requêtes API
+# ---------------------------------------------------------------------------
+class VerdictRequest(BaseModel):
+    artist_id: str
+    artist_name: str
+    liked: bool
+
+
+class DeleteVerdictRequest(BaseModel):
+    artist_id: str
+
+
+class MergeFeedbackRequest(BaseModel):
+    liked: dict[str, str] = {}
+    disliked: dict[str, str] = {}
+    history: list[dict[str, Any]] = []
+
+
+class GistSyncRequest(BaseModel):
+    token: str | None = None
+    gist_id: str | None = None
+
+
+class PlaylistRequest(BaseModel):
+    name: str = "SpotMatt — Pépites Graphe Collaboratif"
+    public: bool = False
+    track_ids: list[str] = []
+
+
+class CrawlRequest(BaseModel):
+    degree2: bool = True
+    min_year: int = config.DEFAULT_MIN_YEAR
+
+
+# ---------------------------------------------------------------------------
+# Endpoints de Diagnostic et d'État
+# ---------------------------------------------------------------------------
+@app.get("/api/status")
+@app.get("/api/state")
+def get_status() -> dict[str, Any]:
+    ensure_initial_data()
+    df = STATE["df_custom"]
+    liked = feedback.liked_seeds()
+    disliked = feedback.disliked_artists()
+    has_lastfm = bool(os.getenv(config.LASTFM_ENV_KEY))
+
+    return {
+        "loaded": STATE["loaded"],
+        "profile": STATE["me"],
+        "user_tracks_count": len(STATE["user_tracks"]),
+        "known_artists_count": len(STATE["known_artists"]),
+        "known_artists": sorted(list(STATE["known_artists"])),
+        "dataset_tracks_count": len(df),
+        "dataset_artists_count": int(df["artists"].nunique() if not df.empty and "artists" in df.columns else 0),
+        "liked_count": len(liked),
+        "disliked_count": len(disliked),
+        "has_lastfm": has_lastfm,
+        "is_crawling": STATE["is_crawling"],
+        "crawl_progress": STATE["crawl_progress"],
+        "crawl_status": STATE["crawl_status"],
+        "available_languages": AVAILABLE_LANGUAGES,
+    }
+
+
+def _clean_record(rec: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {}
+    for k, v in rec.items():
+        if v is None:
+            cleaned[k] = None
+        elif isinstance(v, (list, tuple, dict)):
+            cleaned[k] = v
+        else:
+            try:
+                cleaned[k] = None if pd.isna(v) else v
+            except Exception:
+                cleaned[k] = v
+    return cleaned
+
+
+@app.get("/api/bundle")
+def get_bundle() -> dict[str, Any]:
+    """Exporte l'état complet sous format `spotmatt_bundle.json` pour la PWA iOS autonome."""
+    ensure_initial_data()
+    df = STATE["df_custom"]
+    dataset_records = [_clean_record(r) for r in df.to_dict(orient="records")] if not df.empty else []
+    fb_state = feedback._load()
+
+    return {
+        "version": 1,
+        "exported_at": datetime.now().isoformat(),
+        "dataset": dataset_records,
+        "feedback": fb_state,
+        "profile": STATE["me"],
+        "user_tracks": STATE["user_tracks"],
+        "known_artists": sorted(list(STATE["known_artists"])),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Recommandations
+# ---------------------------------------------------------------------------
+@app.get("/api/recommendations")
+def get_recommendations(
+    min_pop: int = 1,
+    max_pop: int = 62,
+    max_per_artist: int = 1,
+    final_top_n: int = 30,
+    languages: Optional[List[str]] = Query(default=None),
+) -> dict[str, Any]:
+    ensure_initial_data()
+    df = STATE["df_custom"]
+    if df.empty:
+        return {"tracks": [], "count": 0}
+
+    valid_langs: Optional[list[str]] = None
+    if languages is not None and isinstance(languages, (list, set, tuple)):
+        valid_langs = list(languages)
+
+    custom_clean = feedback.apply_feedback(df)
+    final_recs = fuse_and_filter_recommendations(
+        df_all=custom_clean,
+        known_artists=STATE["known_artists"],
+        user_tracks=STATE["user_tracks"],
+        min_popularity=min_pop,
+        max_popularity=max_pop,
+        allowed_languages=valid_langs,
+        max_per_artist=max_per_artist,
+        final_top_n=final_top_n,
+    )
+
+    records = [_clean_record(r) for r in final_recs.to_dict(orient="records")] if not final_recs.empty else []
+    return {"tracks": records, "count": len(records)}
+
+
+# ---------------------------------------------------------------------------
+# Feedback (👍/👎)
+# ---------------------------------------------------------------------------
+@app.get("/api/feedback")
+def get_feedback() -> dict[str, Any]:
+    return {
+        "liked": feedback.liked_seeds(),
+        "disliked": feedback.disliked_artists(),
+        "state": feedback._load(),
+    }
+
+
+@app.post("/api/feedback")
+def post_verdict(req: VerdictRequest) -> dict[str, Any]:
+    feedback.record_verdict(req.artist_id, req.artist_name, liked=req.liked)
+    return {
+        "status": "ok",
+        "liked": feedback.liked_seeds(),
+        "disliked": feedback.disliked_artists(),
+    }
+
+
+@app.delete("/api/feedback")
+def delete_verdict(req: DeleteVerdictRequest) -> dict[str, Any]:
+    feedback.remove_verdict(req.artist_id)
+    return {
+        "status": "ok",
+        "liked": feedback.liked_seeds(),
+        "disliked": feedback.disliked_artists(),
+    }
+
+
+@app.post("/api/feedback/merge")
+def post_merge_feedback(req: MergeFeedbackRequest) -> dict[str, Any]:
+    merged = feedback.merge_feedback(req.model_dump())
+    return {
+        "status": "ok",
+        "liked": feedback.liked_seeds(),
+        "disliked": feedback.disliked_artists(),
+        "state": merged,
+    }
+
+
+@app.post("/api/feedback/sync_gist")
+def post_sync_gist(req: GistSyncRequest) -> dict[str, Any]:
+    merged = feedback.sync_gist(token=req.token, gist_id=req.gist_id)
+    return {
+        "status": "ok",
+        "liked": feedback.liked_seeds(),
+        "disliked": feedback.disliked_artists(),
+        "state": merged,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Export de Playlist Spotify
+# ---------------------------------------------------------------------------
+@app.post("/api/playlist")
+def export_playlist(req: PlaylistRequest) -> dict[str, Any]:
+    if not req.track_ids:
+        raise HTTPException(status_code=400, detail="Aucun titre fourni pour l'export.")
+
+    try:
+        sp = get_spotify_client()
+        desc = "Générée par SpotMatt | 100% nouveaux artistes connectés à mon écosystème (1er & 2e degré)."
+        url = create_recommendation_playlist(
+            sp=sp,
+            track_ids=req.track_ids,
+            name=req.name,
+            description=desc,
+            public=req.public,
+        )
+        feedback.record_playlist(req.track_ids)
+        return {"status": "ok", "url": url}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Crawler Asynchrone
+# ---------------------------------------------------------------------------
+def _crawler_worker(degree2: bool, min_year: int) -> None:
+    with crawl_lock:
+        STATE["is_crawling"] = True
+        STATE["crawl_progress"] = 0.0
+        STATE["crawl_status"] = "Initialisation du crawler Spotify API..."
+
+        def progress_cb(p: float, msg: str) -> None:
+            STATE["crawl_progress"] = min(1.0, float(p))
+            STATE["crawl_status"] = str(msg)
+
+        try:
+            sp_live = get_spotify_client()
+            build_custom_api_dataset(
+                sp=sp_live,
+                user_tracks=STATE["user_tracks"],
+                known_artists=STATE["known_artists"],
+                degree2=degree2,
+                min_year=min_year,
+                extra_seeds=feedback.liked_seeds(),
+                progress_callback=progress_cb,
+            )
+            STATE["df_custom"] = load_custom_api_dataset()
+            STATE["crawl_status"] = f"✨ Dataset mis à jour ({len(STATE['df_custom'])} titres) !"
+            STATE["crawl_progress"] = 1.0
+        except RateLimited as exc:
+            STATE["df_custom"] = load_custom_api_dataset()
+            STATE["crawl_status"] = f"⏳ Limite Spotify atteinte — {len(STATE['df_custom'])} titres en cache."
+        except Exception as exc:
+            STATE["crawl_status"] = f"❌ Erreur crawl : {exc}"
+        finally:
+            STATE["is_crawling"] = False
+
+
+@app.post("/api/crawl")
+def trigger_crawl(req: CrawlRequest, bg_tasks: BackgroundTasks) -> dict[str, Any]:
+    ensure_initial_data()
+    if STATE["is_crawling"]:
+        return {"status": "already_running", "message": "Crawl déjà en cours d'exécution."}
+
+    bg_tasks.add_task(_crawler_worker, degree2=req.degree2, min_year=req.min_year)
+    return {"status": "started", "message": "Exploration démarrée en tâche de fond."}
+
+
+@app.get("/api/crawl/status")
+def crawl_status_endpoint() -> dict[str, Any]:
+    return {
+        "is_crawling": STATE["is_crawling"],
+        "crawl_progress": STATE["crawl_progress"],
+        "crawl_status": STATE["crawl_status"],
+        "dataset_count": len(STATE["df_custom"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Distribution Statique du Frontend SvelteKit (web/build/)
+# ---------------------------------------------------------------------------
+WEB_BUILD_DIR = ROOT_DIR / "web" / "build"
+if WEB_BUILD_DIR.exists() and (WEB_BUILD_DIR / "index.html").exists():
+    app.mount("/_app", StaticFiles(directory=WEB_BUILD_DIR / "_app"), name="_app")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        requested_file = WEB_BUILD_DIR / full_path
+        if full_path and requested_file.is_file():
+            return FileResponse(requested_file)
+        return FileResponse(WEB_BUILD_DIR / "index.html")
+
+
+def main() -> None:
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
+
+
+if __name__ == "__main__":
+    main()
