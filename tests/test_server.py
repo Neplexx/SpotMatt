@@ -11,6 +11,12 @@ sys.path.insert(0, str(ROOT))
 import server
 
 
+@pytest.fixture(autouse=True)
+def isolated_feedback_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(server.config, "FEEDBACK_FILE", tmp_path / "feedback.json")
+    monkeypatch.setattr(server.feedback, "sync_gist", lambda *a, **kw: server.feedback._load())
+
+
 def test_server_status_endpoint():
     status = server.get_status()
     assert "loaded" in status
@@ -27,10 +33,14 @@ def test_server_bundle_endpoint():
     assert bundle["version"] == 1
     assert "exported_at" in bundle
     assert isinstance(bundle["dataset"], list)
+    assert "edges" in bundle
+    assert isinstance(bundle["edges"], list)
     assert "feedback" in bundle
     assert "liked" in bundle["feedback"]
     assert "disliked" in bundle["feedback"]
     assert "history" in bundle["feedback"]
+    assert "updated_at" in bundle["feedback"]
+    assert "removed" in bundle["feedback"]
 
 
 def test_server_recommendations_endpoint():
@@ -60,15 +70,29 @@ def test_server_feedback_cycle():
 
 def test_server_feedback_merge():
     test_id = "test_art_merge_123"
+    server.post_verdict(server.VerdictRequest(artist_id=test_id, artist_name="Merge Artist", liked=True))
+    now_ms = server.feedback._load()["updated_at"][test_id]
+
     merge_req = server.MergeFeedbackRequest(
-        liked={test_id: "Merge Artist"},
-        disliked={},
-        history=[{"action": "like", "artist_id": test_id, "artist_name": "Merge Artist", "timestamp": "2026-01-01"}]
+        liked={},
+        disliked={test_id: "Merge Artist"},
+        history=[{"action": "dislike", "artist_id": test_id, "artist_name": "Merge Artist", "timestamp": "2026-01-01"}],
+        updated_at={test_id: now_ms + 1000},
+        removed={},
     )
     res = server.post_merge_feedback(merge_req)
     assert res["status"] == "ok"
-    liked_ids = [aid for aid, _ in res["liked"]]
-    assert test_id in liked_ids
+    assert test_id not in [aid for aid, _ in res["liked"]]
+    assert test_id in [aid for aid, _ in res["disliked"]]
 
-    # Nettoyage
-    server.delete_verdict(server.DeleteVerdictRequest(artist_id=test_id))
+    remove_req = server.MergeFeedbackRequest(
+        liked={},
+        disliked={},
+        history=[],
+        updated_at={test_id: now_ms + 2000},
+        removed={test_id: now_ms + 2000},
+    )
+    res_removed = server.post_merge_feedback(remove_req)
+    assert test_id not in [aid for aid, _ in res_removed["liked"]]
+    assert test_id not in [aid for aid, _ in res_removed["disliked"]]
+    assert test_id in res_removed["state"]["removed"]

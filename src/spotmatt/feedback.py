@@ -1,6 +1,9 @@
 """Boucle de feedback (👍/👎) et historique des playlists générées, stockés en local."""
 import json
 import os
+import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -9,38 +12,59 @@ import pandas as pd
 
 from spotmatt import config
 
+_lock = threading.RLock()
+
 
 def _load() -> dict:
-    if config.FEEDBACK_FILE.exists():
-        return json.loads(config.FEEDBACK_FILE.read_text(encoding="utf-8"))
-    return {"liked": {}, "disliked": {}, "history": []}
+    with _lock:
+        if config.FEEDBACK_FILE.exists():
+            data = json.loads(config.FEEDBACK_FILE.read_text(encoding="utf-8"))
+            data.setdefault("liked", {})
+            data.setdefault("disliked", {})
+            data.setdefault("history", [])
+            data.setdefault("updated_at", {})
+            data.setdefault("removed", {})
+            return data
+        return {"liked": {}, "disliked": {}, "history": [], "updated_at": {}, "removed": {}}
 
 
 def _save(state: dict) -> None:
-    config.FEEDBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    config.FEEDBACK_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+    with _lock:
+        config.FEEDBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = config.FEEDBACK_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(config.FEEDBACK_FILE)
 
 
 def record_verdict(artist_id: str, artist_name: str, liked: bool) -> None:
     """👍 : l'artiste devient une graine du crawler. 👎 : il est banni des résultats."""
-    state = _load()
-    state["liked" if liked else "disliked"][artist_id] = artist_name
-    state["disliked" if liked else "liked"].pop(artist_id, None)
-    _save(state)
+    with _lock:
+        state = _load()
+        now = int(time.time() * 1000)
+        state["liked" if liked else "disliked"][artist_id] = artist_name
+        state["disliked" if liked else "liked"].pop(artist_id, None)
+        state.setdefault("updated_at", {})[artist_id] = now
+        state.setdefault("removed", {}).pop(artist_id, None)
+        _save(state)
 
 
 def remove_verdict(artist_id: str) -> None:
     """Annule l'évaluation (👍 ou 👎) d'un artiste pour le remettre dans les recommandations."""
-    state = _load()
-    state["liked"].pop(artist_id, None)
-    state["disliked"].pop(artist_id, None)
-    _save(state)
+    with _lock:
+        state = _load()
+        now = int(time.time() * 1000)
+        state["liked"].pop(artist_id, None)
+        state["disliked"].pop(artist_id, None)
+        state.setdefault("removed", {})[artist_id] = now
+        state.setdefault("updated_at", {})[artist_id] = now
+        _save(state)
 
 
 def record_playlist(track_ids: list[str]) -> None:
-    state = _load()
-    state["history"].append({"date": datetime.now().isoformat(timespec="seconds"), "track_ids": track_ids})
-    _save(state)
+    with _lock:
+        state = _load()
+        state["history"].append({"date": datetime.now().isoformat(timespec="seconds"), "track_ids": track_ids})
+        _save(state)
 
 
 def liked_seeds() -> list[tuple[str, str]]:
@@ -73,8 +97,8 @@ def apply_feedback(df: pd.DataFrame) -> pd.DataFrame:
     if out.empty or "collab_score" not in out.columns:
         return out
 
-    liked_names = {n.strip().lower() for n in state["liked"].values() if n}
-    disliked_names = {n.strip().lower() for n in state["disliked"].values() if n}
+    liked_names = {n.strip().lower() for n in state["liked"].values() if n and n.strip()}
+    disliked_names = {n.strip().lower() for n in state["disliked"].values() if n and n.strip()}
     if not liked_names and not disliked_names:
         return out
 
@@ -83,9 +107,12 @@ def apply_feedback(df: pd.DataFrame) -> pd.DataFrame:
         try:
             edges = pd.read_csv(config.EDGES_CSV)
             liked_rows = edges[edges["artist"].astype(str).str.strip().str.lower().isin(liked_names)]
-            boosted_sources |= {s.strip().lower() for s in liked_rows["source"].dropna().astype(str)}
+            boosted_sources |= {
+                s.strip().lower() for s in liked_rows["source"].dropna().astype(str) if s.strip()
+            }
         except Exception:
             pass
+    boosted_sources -= disliked_names
 
     context_col = (
         out.get("why", pd.Series("", index=out.index)).fillna("").astype(str)
@@ -93,11 +120,20 @@ def apply_feedback(df: pd.DataFrame) -> pd.DataFrame:
         + out.get("track_genre", pd.Series("", index=out.index)).fillna("").astype(str)
     ).str.lower()
 
+    def _artist_pattern(name: str) -> str:
+        return rf"(?:^|[^\w]){re.escape(name)}(?:$|[^\w])"
+
     multipliers = pd.Series(1.0, index=out.index)
     for d_name in disliked_names:
-        multipliers = multipliers.where(~context_col.str.contains(d_name, regex=False), multipliers * 0.70)
+        multipliers = multipliers.where(
+            ~context_col.str.contains(_artist_pattern(d_name), regex=True),
+            multipliers * 0.70,
+        )
     for b_src in boosted_sources:
-        multipliers = multipliers.where(~context_col.str.contains(b_src, regex=False), multipliers * 1.12)
+        multipliers = multipliers.where(
+            ~context_col.str.contains(_artist_pattern(b_src), regex=True),
+            multipliers * 1.12,
+        )
 
     out["collab_score"] = (out["collab_score"] * multipliers).clip(0.0, 1.0).round(4)
     if "content_score" in out.columns:
@@ -106,33 +142,78 @@ def apply_feedback(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def merge_feedback(incoming: dict) -> dict:
-    """Fusionne un état de feedback distant (Gist / PWA) avec l'état local."""
-    state = _load()
-    inc_liked = incoming.get("liked", {}) or {}
-    inc_disliked = incoming.get("disliked", {}) or {}
+    """Fusionne un état de feedback distant (Gist / PWA) avec l'état local par horodatage."""
+    with _lock:
+        state = _load()
+        loc_liked = state.get("liked", {}) or {}
+        loc_disliked = state.get("disliked", {}) or {}
+        loc_removed = state.get("removed", {}) or {}
+        loc_updated = state.get("updated_at", {}) or {}
 
-    liked = {**state.get("liked", {}), **inc_liked}
-    disliked = {**state.get("disliked", {}), **inc_disliked}
+        rem_liked = incoming.get("liked", {}) or {}
+        rem_disliked = incoming.get("disliked", {}) or {}
+        rem_removed = incoming.get("removed", {}) or {}
+        rem_updated = incoming.get("updated_at", {}) or {}
 
-    for aid in list(inc_liked.keys()):
-        disliked.pop(aid, None)
-    for aid in list(inc_disliked.keys()):
-        liked.pop(aid, None)
+        liked: dict[str, str] = {}
+        disliked: dict[str, str] = {}
+        removed: dict[str, int] = {}
+        updated_at: dict[str, int] = {}
 
-    seen = set()
-    history = []
-    for h in (incoming.get("history", []) + state.get("history", [])):
-        if isinstance(h, dict):
-            key = json.dumps(h, sort_keys=True)
-            if key not in seen:
-                seen.add(key)
+        all_ids = (
+            set(loc_liked)
+            | set(loc_disliked)
+            | set(loc_removed)
+            | set(rem_liked)
+            | set(rem_disliked)
+            | set(rem_removed)
+        )
+        for aid in all_ids:
+            loc_has = aid in loc_liked or aid in loc_disliked or aid in loc_removed
+            rem_has = aid in rem_liked or aid in rem_disliked or aid in rem_removed
+            t_loc = loc_updated.get(aid, loc_removed.get(aid, 0))
+            t_rem = rem_updated.get(aid, rem_removed.get(aid, 0))
+
+            use_local = loc_has and (not rem_has or t_loc >= t_rem)
+            if use_local:
+                if aid in loc_liked:
+                    liked[aid] = loc_liked[aid]
+                elif aid in loc_disliked:
+                    disliked[aid] = loc_disliked[aid]
+                else:
+                    removed[aid] = loc_removed[aid]
+                if aid in loc_updated or t_loc > 0:
+                    updated_at[aid] = t_loc
+            else:
+                if aid in rem_liked:
+                    liked[aid] = rem_liked[aid]
+                elif aid in rem_disliked:
+                    disliked[aid] = rem_disliked[aid]
+                else:
+                    removed[aid] = rem_removed[aid]
+                if aid in rem_updated or t_rem > 0:
+                    updated_at[aid] = t_rem
+
+        seen = set()
+        history = []
+        for h in (incoming.get("history", []) + state.get("history", [])):
+            if isinstance(h, dict):
+                key = json.dumps(h, sort_keys=True)
+                if key not in seen:
+                    seen.add(key)
+                    history.append(h)
+            else:
                 history.append(h)
-        else:
-            history.append(h)
 
-    merged = {"liked": liked, "disliked": disliked, "history": history}
-    _save(merged)
-    return merged
+        merged = {
+            "liked": liked,
+            "disliked": disliked,
+            "history": history,
+            "updated_at": updated_at,
+            "removed": removed,
+        }
+        _save(merged)
+        return merged
 
 
 def sync_gist(token: str | None = None, gist_id: str | None = None) -> dict:
@@ -159,8 +240,10 @@ def sync_gist(token: str | None = None, gist_id: str | None = None) -> dict:
                 remote_state = json.loads(content)
                 merged = merge_feedback(remote_state)
                 if (
-                    merged.get("liked") != remote_state.get("liked")
-                    or merged.get("disliked") != remote_state.get("disliked")
+                    merged.get("liked") != (remote_state.get("liked") or {})
+                    or merged.get("disliked") != (remote_state.get("disliked") or {})
+                    or merged.get("removed") != (remote_state.get("removed") or {})
+                    or len(merged.get("history", [])) != len(remote_state.get("history") or [])
                 ):
                     patch_payload = json.dumps({
                         "description": "SpotMatt — Synchronisation Feedback (Secret)",

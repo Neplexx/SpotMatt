@@ -179,13 +179,51 @@ def test_feedback_realtime_branch_rescoring(tmp_path, monkeypatch):
     )
     feedback.record_verdict("id_liked", "LikedArt", liked=True)
     feedback.record_verdict("id_disliked", "BadInter", liked=False)
+    feedback.record_verdict("id_short", "Cin", liked=False)
     df = pd.DataFrame({
-        "track_id": ["t_boost", "t_penal"],
-        "artist_ids": ["c1", "c2"],
-        "collab_score": [0.8, 0.8],
-        "why": ["1 connexion : SeedPepite (featuring)", "1 connexion : BadInter (2e degré) (release)"],
-        "track_genre": ["Via: SeedPepite", "Via: BadInter (2e degré)"],
+        "track_id": ["t_boost", "t_penal", "t_unicode"],
+        "artist_ids": ["c1", "c2", "c3"],
+        "collab_score": [0.8, 0.8, 0.8],
+        "why": [
+            "1 connexion : SeedPepite (featuring)",
+            "1 connexion : BadInter (2e degré) (release)",
+            "1 connexion : Cinéma (featuring)",
+        ],
+        "track_genre": ["Via: SeedPepite", "Via: BadInter (2e degré)", "Via: Cinéma"],
     })
     res = feedback.apply_feedback(df).set_index("track_id")
     assert res.loc["t_boost", "collab_score"] > 0.8
     assert res.loc["t_penal", "collab_score"] < 0.8
+    assert res.loc["t_unicode", "collab_score"] == pytest.approx(0.8)
+
+
+def test_feedback_timestamp_merge_and_tombstone(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FEEDBACK_FILE", tmp_path / "fb.json")
+    feedback._save({
+        "liked": {"a1": "Art1"},
+        "disliked": {},
+        "history": [],
+        "updated_at": {"a1": 100},
+        "removed": {},
+    })
+    merged = feedback.merge_feedback({
+        "liked": {},
+        "disliked": {"a1": "Art1"},
+        "history": [],
+        "updated_at": {"a1": 200},
+        "removed": {},
+    })
+    assert "a1" not in merged["liked"]
+    assert merged["disliked"] == {"a1": "Art1"}
+
+    feedback.remove_verdict("a1")
+    merged_after_rm = feedback.merge_feedback({
+        "liked": {"a1": "Art1"},
+        "disliked": {},
+        "history": [],
+        "updated_at": {"a1": 200},
+        "removed": {},
+    })
+    assert "a1" not in merged_after_rm["liked"]
+    assert "a1" not in merged_after_rm["disliked"]
+    assert "a1" in merged_after_rm["removed"]

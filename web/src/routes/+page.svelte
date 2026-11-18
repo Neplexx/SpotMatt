@@ -4,6 +4,7 @@
 	import {
 		applyFeedback,
 		fuseAndFilterRecommendations,
+		type Edge,
 		type FeedbackState,
 		type Track
 	} from '../lib/recommender';
@@ -12,14 +13,18 @@
 		importBundle,
 		syncPublishedDataset,
 		loadDataset,
+		loadEdges,
 		loadFeedback,
 		loadProfileData,
 		saveDataset,
+		saveEdges,
 		saveFeedback,
 		saveProfileData
 	} from '../lib/storage';
 	import {
 		getGistConfig,
+		loadGistConfig,
+		saveGistConfig,
 		setupGist,
 		clearGistConfig,
 		syncGist,
@@ -43,11 +48,12 @@
 	const AVAILABLE_LANGUAGES = [
 		'Français 🇫🇷',
 		'Anglais / International 🇬🇧',
-		'Espagnol / Latino 🇪🇸',
-		'Allemand 🇩🇪',
-		'Italien 🇮🇹',
-		'Japonais / Coréen 🇯🇵',
-		'Instrumental / Autre 🌐'
+		'Japonais 🇯🇵',
+		'Coréen 🇰🇷',
+		'Chinois 🇨🇳',
+		'Russe / Slave 🇷🇺',
+		'Indien 🇮🇳',
+		'Arabe / Persan 🌍'
 	];
 
 	// =========================================================================
@@ -60,10 +66,13 @@
 	let lastfmConnected = $state(false);
 
 	let dataset = $state<Track[]>([]);
+	let edges = $state<Edge[]>([]);
 	let feedbackState = $state<FeedbackState>({
 		liked: {},
 		disliked: {},
-		history: []
+		history: [],
+		updated_at: {},
+		removed: {}
 	});
 
 	// Filtres de mixage (identiques à app.py)
@@ -73,7 +82,7 @@
 		min_pop: 1,
 		max_per_artist: 1,
 		final_top_n: 30,
-		min_year: 2015,
+		min_year: 2020,
 		degree2: true,
 		playlist_name: 'SpotMatt — Pépites Graphe Collaboratif',
 		is_public: false
@@ -146,7 +155,7 @@
 		if (!dataset || dataset.length === 0) return [];
 
 		// 1. Applique le feedback (exclusion des artistes notés & ajustement des scores)
-		const cleaned = applyFeedback(dataset, feedbackState);
+		const cleaned = applyFeedback(dataset, feedbackState, edges);
 		if (cleaned.length === 0) return [];
 
 		// 2. Filtrage & diversité selon les curseurs de la console
@@ -167,13 +176,15 @@
 	async function initApp() {
 		// 1. Charge d'abord l'état persistant IndexedDB (immédiat pour PWA hors-ligne)
 		try {
-			const [localData, localFb, localProfile] = await Promise.all([
+			const [localData, localEdges, localFb, localProfile] = await Promise.all([
 				loadDataset(),
+				loadEdges(),
 				loadFeedback(),
 				loadProfileData()
 			]);
 
 			if (localData && localData.length > 0) dataset = localData;
+			if (localEdges && localEdges.length > 0) edges = localEdges;
 			if (localFb) feedbackState = localFb;
 			if (localProfile) {
 				profileName = localProfile.profile?.display_name || localProfile.profile?.id || 'Mode Hors-Ligne';
@@ -190,10 +201,12 @@
 				const b = await syncPublishedDataset(resolve('/') + 'dataset.enc');
 				if (b) {
 					dataset = b.dataset;
+					edges = b.edges || [];
 					feedbackState = b.feedback;
 					userTracks = b.user_tracks;
 					knownArtists = b.known_artists;
 					profileName = b.profile.display_name || b.profile.id || 'Mode Hors-Ligne';
+					gistConfig = await loadGistConfig();
 					showToast(`✅ Dataset synchronisé (${dataset.length} titres)`, 'positive');
 				}
 			} catch (e: any) {
@@ -202,8 +215,10 @@
 		}
 
 		// 1c. Synchro auto des avis avec le Gist GitHub secret (si configuré)
-		gistConfig = getGistConfig();
+		gistConfig = await loadGistConfig();
 		if (gistConfig) {
+			gistInputToken = gistConfig.token;
+			gistInputId = gistConfig.gistId;
 			try {
 				const gRes = await syncGist(feedbackState);
 				if (gRes) {
@@ -214,6 +229,15 @@
 				}
 			} catch (e: any) {
 				console.warn('Erreur synchro auto Gist:', e);
+			}
+		} else if (typeof localStorage !== 'undefined') {
+			try {
+				const partialToken = localStorage.getItem('spotmatt_gist_token')?.trim() || '';
+				const partialId = localStorage.getItem('spotmatt_gist_id')?.trim() || '';
+				if (partialToken) gistInputToken = partialToken;
+				if (partialId) gistInputId = partialId;
+			} catch {
+				// Ignore localStorage errors
 			}
 		}
 
@@ -277,6 +301,14 @@
 						console.warn('saveProfileData:', e)
 					);
 				}
+				if (Array.isArray(bundle.edges)) {
+					edges = bundle.edges;
+					await saveEdges(edges).catch((e) => console.warn('saveEdges:', e));
+				}
+				if (!gistConfig && bundle.gist_config?.token && bundle.gist_config?.gist_id) {
+					saveGistConfig(bundle.gist_config.token, bundle.gist_config.gist_id);
+					gistConfig = await loadGistConfig();
+				}
 			}
 		} catch (err) {
 			backendOnline = false;
@@ -319,6 +351,10 @@
 									if (b.dataset && b.dataset.length > 0) {
 										dataset = b.dataset;
 										await saveDataset(dataset);
+										if (Array.isArray(b.edges)) {
+											edges = b.edges;
+											await saveEdges(edges);
+										}
 										showToast(`✨ Dataset mis à jour (${dataset.length} titres) !`, 'positive');
 									}
 								});
@@ -342,22 +378,45 @@
 	// =========================================================================
 	// ACTIONS : LECTURE SPOTIFY, CRAWLER, VERDICT, EXPORT
 	// =========================================================================
+	let knownArtistsSet = $derived(new Set(knownArtists.map((a) => a.trim().toLowerCase())));
+
+	function pickTargetArtist(
+		rawIds: string[],
+		rawNames: string[],
+		fallbackName: string
+	): { id: string; name: string } {
+		if (rawIds.length > 1 && rawNames.length > 1) {
+			const idx = rawNames.findIndex((name) => !knownArtistsSet.has(name.trim().toLowerCase()));
+			if (idx !== -1 && rawIds[idx]) {
+				return { id: rawIds[idx], name: rawNames[idx] };
+			}
+		}
+		return { id: rawIds[0] || '', name: rawNames[0] || fallbackName };
+	}
+
 	function openInSpotify(trackId: string, trackName = '') {
 		showToast(`▶️ Lecture de « ${trackName || trackId} » sur Spotify`, 'negative', 2500);
 
 		const spotifyUri = `spotify:track:${trackId}`;
 		const webUrl = `https://open.spotify.com/track/${trackId}`;
+		const openedAt = Date.now();
 
 		window.location.href = spotifyUri;
 
 		setTimeout(() => {
-			window.open(webUrl, '_blank');
-		}, 800);
+			if (!document.hidden && document.hasFocus() && Date.now() - openedAt < 2000) {
+				window.open(webUrl, '_blank');
+			}
+		}, 900);
 	}
 
 	async function handleVerdict(artistId: string, artistName: string, liked: boolean) {
+		const now = Date.now();
 		const newLiked = { ...feedbackState.liked };
 		const newDisliked = { ...feedbackState.disliked };
+		const newUpdatedAt = { ...(feedbackState.updated_at || {}), [artistId]: now };
+		const newRemoved = { ...(feedbackState.removed || {}) };
+		delete newRemoved[artistId];
 
 		if (liked) {
 			newLiked[artistId] = artistName;
@@ -370,7 +429,9 @@
 		feedbackState = {
 			...feedbackState,
 			liked: newLiked,
-			disliked: newDisliked
+			disliked: newDisliked,
+			updated_at: newUpdatedAt,
+			removed: newRemoved
 		};
 
 		await saveFeedback(feedbackState);
@@ -392,8 +453,11 @@
 	}
 
 	async function handleRemoveVerdict(artistId: string, artistName: string) {
+		const now = Date.now();
 		const newLiked = { ...feedbackState.liked };
 		const newDisliked = { ...feedbackState.disliked };
+		const newUpdatedAt = { ...(feedbackState.updated_at || {}), [artistId]: now };
+		const newRemoved = { ...(feedbackState.removed || {}), [artistId]: now };
 
 		delete newLiked[artistId];
 		delete newDisliked[artistId];
@@ -401,7 +465,9 @@
 		feedbackState = {
 			...feedbackState,
 			liked: newLiked,
-			disliked: newDisliked
+			disliked: newDisliked,
+			updated_at: newUpdatedAt,
+			removed: newRemoved
 		};
 
 		await saveFeedback(feedbackState);
@@ -426,7 +492,8 @@
 		gistError = null;
 		try {
 			const res = await setupGist(gistInputToken, gistInputId, feedbackState);
-			gistConfig = getGistConfig();
+			gistInputId = res.gistId;
+			gistConfig = await loadGistConfig();
 			showToast(
 				res.isNew ? '✨ Nouveau Gist secret créé et connecté !' : '🔗 Gist secret connecté !',
 				'positive'
@@ -545,6 +612,7 @@
 			];
 			feedbackState = { ...feedbackState, history: newHistory };
 			await saveFeedback(feedbackState);
+			debouncedPushToGist(feedbackState);
 
 			showToast('🎉 Playlist créée sur ton compte Spotify !', 'positive');
 			if (data.url) {
@@ -565,10 +633,16 @@
 		try {
 			const bundle = await importBundle(file);
 			dataset = bundle.dataset;
+			edges = bundle.edges || [];
 			feedbackState = bundle.feedback;
 			userTracks = bundle.user_tracks;
 			knownArtists = bundle.known_artists;
 			profileName = bundle.profile.display_name || bundle.profile.id || 'Mode Hors-Ligne';
+			gistConfig = await loadGistConfig();
+			if (gistConfig) {
+				gistInputToken = gistConfig.token;
+				gistInputId = gistConfig.gistId;
+			}
 
 			showToast(`✅ Bundle importé avec succès (${dataset.length} titres) !`, 'positive');
 			syncModalOpen = false;
@@ -593,53 +667,43 @@
 </svelte:head>
 
 <!-- CONTENEUR CENTRAL UNIQUE (ZÉRO BARRE LATÉRALE) -->
-<main class="w-full max-w-6xl mx-auto px-3 sm:px-8 py-4 sm:py-6 flex flex-col gap-4 sm:gap-6">
+<main
+	class="w-full max-w-6xl mx-auto px-3 sm:px-8 flex flex-col gap-4 sm:gap-6"
+	style="padding-top: max(1.5rem, calc(env(safe-area-inset-top, 0px) + 0.85rem)); padding-bottom: max(2rem, calc(env(safe-area-inset-bottom, 0px) + 1.25rem));"
+>
 
 	<!-- =====================================================================
 	     1. BARRE DE NAVIGATION FLOTTANTE ARRONDIE (HERO BAR)
 	     ===================================================================== -->
 	<header class="glass-panel w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between p-3.5 sm:px-6 sm:py-4 rounded-3xl sm:rounded-full gap-3 sm:gap-4">
-		<!-- Haut mobile / Gauche PC : Logo Studio SpotMatt + Bouton Sync Mobile -->
-		<div class="flex items-center justify-between sm:justify-start gap-3 w-full sm:w-auto">
-			<div class="flex items-center gap-2.5 sm:gap-3.5">
-				<div
-					class="w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shadow-lg flex-shrink-0"
-					style="background: linear-gradient(135deg, #FF1744, #D50032); box-shadow: 0 0 20px rgba(255,23,68,0.5);"
-				>
-					<span class="material-icons text-white text-[20px] sm:text-[24px]">graphic_eq</span>
-				</div>
-				<div class="flex flex-col">
-					<div class="flex items-center gap-1.5 sm:gap-2">
-						<span class="text-xl sm:text-2xl font-extrabold tracking-tight text-white">SpotMatt</span>
-						<span
-							class="text-[9px] sm:text-[10px] font-extrabold tracking-widest px-2 sm:px-2.5 py-0.5 rounded-full bg-[#FF1744]/20 text-[#FF4569] border border-[#FF1744]/40"
-						>
-							STUDIO
-						</span>
-					</div>
-					<span class="text-xs text-rose-200/60 hidden sm:block">
-						Explorateur de graphe collaboratif au 1er & 2e degré
+		<!-- Haut mobile / Gauche PC : Logo Studio SpotMatt -->
+		<div class="flex items-center gap-2.5 sm:gap-3.5 w-full sm:w-auto">
+			<div
+				class="w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shadow-lg flex-shrink-0"
+				style="background: linear-gradient(135deg, #FF1744, #D50032); box-shadow: 0 0 20px rgba(255,23,68,0.5);"
+			>
+				<span class="material-icons text-white text-[20px] sm:text-[24px]">graphic_eq</span>
+			</div>
+			<div class="flex flex-col">
+				<div class="flex items-center gap-1.5 sm:gap-2">
+					<span class="text-xl sm:text-2xl font-extrabold tracking-tight text-white">SpotMatt</span>
+					<span
+						class="text-[9px] sm:text-[10px] font-extrabold tracking-widest px-2 sm:px-2.5 py-0.5 rounded-full bg-[#FF1744]/20 text-[#FF4569] border border-[#FF1744]/40"
+					>
+						STUDIO
 					</span>
 				</div>
+				<span class="text-xs text-rose-200/60 hidden sm:block">
+					Explorateur de graphe collaboratif au 1er & 2e degré
+				</span>
 			</div>
-
-			<!-- Bouton Sync mobile en haut à droite -->
-			<button
-				type="button"
-				onclick={() => (syncModalOpen = true)}
-				class="sm:hidden px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer"
-				title="Synchronisation et transfert de dataset"
-			>
-				<span class="material-icons text-sm text-[#FF4569]">cloud_sync</span>
-				<span>Sync</span>
-			</button>
 		</div>
 
 		<!-- Bas mobile / Droite PC : Profil, Sync JSON PWA & Bouton Crawler -->
-		<div class="flex items-center gap-2 sm:gap-3 flex-wrap sm:flex-nowrap justify-between sm:justify-end w-full sm:w-auto">
+		<div class="flex items-center gap-2 sm:gap-3 justify-between sm:justify-end w-full sm:w-auto">
 			<!-- Badge profil -->
 			<div
-				class="text-[11px] sm:text-xs font-medium text-rose-100/90 bg-white/5 border border-white/10 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full flex items-center gap-2 max-w-full truncate"
+				class="text-[11px] sm:text-xs font-medium text-rose-100/90 bg-white/5 border border-white/10 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full flex items-center gap-2 min-w-0 flex-1 sm:flex-initial truncate"
 			>
 				<span
 					class="w-2 h-2 rounded-full flex-shrink-0 {backendOnline ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}"
@@ -652,36 +716,39 @@
 				<button
 					type="button"
 					onclick={launchPythonServer}
-					class="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/5 hover:bg-white/10 border border-[#FF1744]/40 text-xs font-bold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer"
+					class="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/5 hover:bg-white/10 border border-[#FF1744]/40 text-xs font-bold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer flex-shrink-0"
 					title="Démarre le serveur Python local via le lanceur spotmatt://"
 				>
 					<span class="material-icons text-sm text-[#FF4569]">power_settings_new</span>
-					<span>🖥️ Serveur PC</span>
+					<span>Serveur PC</span>
 				</button>
 			{/if}
 
-			<!-- Bouton Sync / JSON (desktop / tablette) -->
+			<!-- Bouton Sync (Mobile & Desktop) -->
 			<button
 				type="button"
 				onclick={() => (syncModalOpen = true)}
-				class="hidden sm:flex px-4 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-rose-100 items-center gap-1.5 transition-all cursor-pointer"
+				class="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer flex-shrink-0"
 				title="Synchronisation et transfert de dataset"
 			>
-				<span class="material-icons text-sm text-[#FF4569]">cell_tower</span>
-				<span>📲 Sync / JSON</span>
+				<span class="material-icons text-sm text-[#FF4569]">cloud_sync</span>
+				<span class="sm:hidden">Sync</span>
+				<span class="hidden sm:inline">Sync / JSON</span>
 			</button>
 
-			<!-- Bouton Actualiser le Graphe -->
-			<button
-				type="button"
-				onclick={runCrawler}
-				disabled={isCrawling}
-				class="red-glow-btn px-4 sm:px-5 py-1.5 sm:py-2 text-xs font-bold flex items-center gap-2 cursor-pointer flex-shrink-0"
-				title={backendOnline ? 'Relancer l’exploration' : 'Serveur Python PC requis'}
-			>
-				<span class="material-icons text-sm {isCrawling ? 'animate-spin' : ''}">sync</span>
-				<span>{isCrawling ? 'Exploration...' : '🔄 Actualiser le Graphe'}</span>
-			</button>
+			<!-- Bouton Actualiser le Graphe (uniquement si serveur PC connecté) -->
+			{#if backendOnline}
+				<button
+					type="button"
+					onclick={runCrawler}
+					disabled={isCrawling}
+					class="red-glow-btn px-4 sm:px-5 py-1.5 sm:py-2 text-xs font-bold flex items-center gap-2 cursor-pointer flex-shrink-0"
+					title="Relancer l’exploration"
+				>
+					<span class="material-icons text-sm {isCrawling ? 'animate-spin' : ''}">sync</span>
+					<span>{isCrawling ? 'Exploration...' : 'Actualiser le graphe'}</span>
+				</button>
+			{/if}
 		</div>
 	</header>
 
@@ -765,18 +832,18 @@
 			</div>
 		</div>
 
-		<!-- 4. Graines 👍 ajoutées -->
+		<!-- 4. Graines ajoutées -->
 		<div class="metric-pill p-3 sm:px-5 sm:py-4 flex flex-col sm:flex-row justify-between sm:items-center gap-1 sm:gap-0">
 			<div class="flex items-center justify-between sm:hidden w-full mb-1">
-				<span class="text-[11px] font-semibold text-rose-200/70">Graines 👍</span>
+				<span class="text-[11px] font-semibold text-rose-200/70">Graines ajoutées</span>
 				<div class="w-7 h-7 rounded-lg bg-[#FF1744]/15 border border-[#FF1744]/30 flex items-center justify-center flex-shrink-0">
 					<span class="material-icons text-[#FF1744] text-[15px]">favorite</span>
 				</div>
 			</div>
 			<div class="flex flex-col gap-0.5 min-w-0">
-				<span class="text-xs font-medium text-rose-200/60 hidden sm:block truncate">Graines 👍 ajoutées</span>
+				<span class="text-xs font-medium text-rose-200/60 hidden sm:block truncate">Graines ajoutées</span>
 				<span class="text-2xl sm:text-3xl font-extrabold text-white tracking-tight">{likedList.length}</span>
-				<span class="text-[10px] sm:text-[11px] text-[#FF4569]/80 truncate">{dislikedList.length} bannis (👎)</span>
+				<span class="text-[10px] sm:text-[11px] text-[#FF4569]/80 truncate">{dislikedList.length} bannis</span>
 			</div>
 			<div
 				class="hidden sm:flex w-11 h-11 rounded-2xl bg-[#FF1744]/15 border border-[#FF1744]/30 items-center justify-center flex-shrink-0"
@@ -794,7 +861,7 @@
 		<div class="w-full flex items-center justify-between flex-wrap gap-3">
 			<div class="flex items-center gap-2.5">
 				<span class="material-icons text-[#FF1744] text-[22px]">tune</span>
-				<h2 class="text-base font-bold text-white tracking-tight">Console de Filtrage & Calibrage</h2>
+				<h2 class="text-base font-bold text-white tracking-tight">Console de filtrage</h2>
 			</div>
 
 			<div class="flex items-center gap-4 flex-wrap">
@@ -829,7 +896,7 @@
 			<!-- Curseur 1 : Popularité Max -->
 			<div class="bg-black/30 border border-white/5 rounded-2xl p-4 flex flex-col gap-2">
 				<div class="w-full flex justify-between items-center">
-					<span class="text-xs font-medium text-rose-200/70">🕵️ Popularité Max</span>
+					<span class="text-xs font-medium text-rose-200/70">Popularité max</span>
 					<span class="text-xs font-extrabold text-[#FF4569] bg-[#FF1744]/15 px-2.5 py-0.5 rounded-full">
 						{filters.max_pop}/100
 					</span>
@@ -847,7 +914,7 @@
 			<!-- Curseur 2 : Popularité Min -->
 			<div class="bg-black/30 border border-white/5 rounded-2xl p-4 flex flex-col gap-2">
 				<div class="w-full flex justify-between items-center">
-					<span class="text-xs font-medium text-rose-200/70">🔥 Popularité Min</span>
+					<span class="text-xs font-medium text-rose-200/70">Popularité min</span>
 					<span class="text-xs font-extrabold text-[#FF4569] bg-[#FF1744]/15 px-2.5 py-0.5 rounded-full">
 						{filters.min_pop}/100
 					</span>
@@ -865,7 +932,7 @@
 			<!-- Curseur 3 : Max titres / artiste -->
 			<div class="bg-black/30 border border-white/5 rounded-2xl p-4 flex flex-col gap-2">
 				<div class="w-full flex justify-between items-center">
-					<span class="text-xs font-medium text-rose-200/70">🎯 Max titres / artiste</span>
+					<span class="text-xs font-medium text-rose-200/70">Max titres par artiste</span>
 					<span class="text-xs font-extrabold text-[#FF4569] bg-[#FF1744]/15 px-2.5 py-0.5 rounded-full">
 						{filters.max_per_artist}
 					</span>
@@ -883,7 +950,7 @@
 			<!-- Curseur 4 : Taille de la sélection -->
 			<div class="bg-black/30 border border-white/5 rounded-2xl p-4 flex flex-col gap-2">
 				<div class="w-full flex justify-between items-center">
-					<span class="text-xs font-medium text-rose-200/70">🎵 Taille de la sélection</span>
+					<span class="text-xs font-medium text-rose-200/70">Taille de la sélection</span>
 					<span class="text-xs font-extrabold text-[#FF4569] bg-[#FF1744]/15 px-2.5 py-0.5 rounded-full">
 						{filters.final_top_n} titres
 					</span>
@@ -911,7 +978,7 @@
 					onkeydown={(e) => e.key === 'Enter' && (langDropdownOpen = !langDropdownOpen)}
 				>
 					<div class="flex items-center justify-between text-xs text-rose-200/70">
-						<span>🌍 Scènes & Langues autorisées</span>
+						<span>Langues autorisées</span>
 						<span class="material-icons text-sm text-[#FF4569]">
 							{langDropdownOpen ? 'expand_less' : 'expand_more'}
 						</span>
@@ -966,7 +1033,7 @@
 			<!-- Input Nom Playlist + Checkbox Publique + Bouton Exporter -->
 			<div class="lg:col-span-7 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
 				<div class="flex-1 bg-black/30 border border-white/10 focus-within:border-[#FF1744] rounded-2xl px-4 py-2 flex flex-col transition-all min-w-0">
-					<label for="playlist-name-input" class="text-[10px] text-rose-200/60 font-semibold">Nom de la playlist à créer</label>
+					<label for="playlist-name-input" class="text-[10px] text-rose-200/60 font-semibold">Nom de la playlist</label>
 					<input
 						id="playlist-name-input"
 						type="text"
@@ -993,7 +1060,7 @@
 						title="Créer la playlist sur ton compte Spotify"
 					>
 						<span class="material-icons text-sm">headphones</span>
-						<span>{isExporting ? 'Création...' : '🎧 Exporter vers Spotify'}</span>
+						<span>{isExporting ? 'Création...' : 'Exporter vers Spotify'}</span>
 					</button>
 				</div>
 			</div>
@@ -1012,7 +1079,7 @@
 			<div class="flex items-center gap-2">
 				<span class="material-icons text-[#FF1744] text-base">history</span>
 				<span>
-					📜 Historique de tes avis ({likedList.length} 👍 J'aime · {dislikedList.length} 👎 Pas pour moi)
+					Historique Avis ({likedList.length + dislikedList.length})
 				</span>
 			</div>
 			<span class="material-icons text-rose-200/60 text-sm transition-transform {historyOpen ? 'rotate-180' : ''}">
@@ -1036,7 +1103,7 @@
 											? 'bg-[#FF1744]/20 text-[#FF4569] border-[#FF1744]/40'
 											: 'bg-white/5 text-neutral-400 border-white/10'}"
 									>
-										{entry.liked ? '👍 Graine' : '👎 Écarté'}
+										{entry.liked ? 'Graine' : 'Banni'}
 									</span>
 									<span class="text-sm font-semibold text-white truncate">{entry.name}</span>
 								</div>
@@ -1047,7 +1114,7 @@
 										onclick={() => handleVerdict(entry.id, entry.name, !entry.liked)}
 										class="rounded-full px-2.5 py-1 text-xs text-neutral-300 hover:text-white bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
 									>
-										{entry.liked ? 'Passer en 👎' : 'Passer en 👍'}
+										{entry.liked ? 'Bannir' : 'Graine'}
 									</button>
 									<button
 										type="button"
@@ -1075,13 +1142,13 @@
 			<div class="flex flex-col gap-0.5">
 				<h3 class="text-2xl font-extrabold text-white tracking-tight">
 					{#if finalRecs.length > 0}
-						🔥 Top {finalRecs.length} Découvertes Musicales
+						Top {finalRecs.length} Découvertes
 					{:else}
 						Aucune recommandation
 					{/if}
 				</h3>
 				<p class="text-xs text-rose-200/60">
-					Clique sur un morceau pour le lancer directement dans ton application Spotify Desktop, ou note-le avec 👍 / 👎.
+					Touche un morceau pour l'écouter ou l'évaluer.
 				</p>
 			</div>
 		</div>
@@ -1092,8 +1159,7 @@
 				<span class="material-icons text-[#FF1744] text-[36px]">sync_problem</span>
 				<span class="text-base font-bold text-white">Dataset vide</span>
 				<span class="text-xs text-rose-200/60 max-w-md">
-					Clique sur « 🔄 Actualiser le Graphe » si ton PC est allumé, ou utilise « 📲 Sync / JSON » pour importer ton fichier
-					<code class="text-[#FF4569]">spotmatt_bundle.json</code>.
+					Synchronise ton catalogue via « Sync / JSON » ou connecte ton PC pour explorer.
 				</span>
 			</div>
 		{:else if finalRecs.length === 0}
@@ -1101,7 +1167,7 @@
 				<span class="material-icons text-[#FF1744] text-[36px]">search_off</span>
 				<span class="text-base font-bold text-white">Aucun titre ne correspond à ces filtres.</span>
 				<span class="text-xs text-rose-200/60">
-					Augmente légèrement le curseur « Popularité Max » ou ajoute d'autres langues.
+					Augmente légèrement le curseur « Popularité max » ou ajoute d'autres langues.
 				</span>
 			</div>
 		{:else}
@@ -1110,8 +1176,9 @@
 				{@const artistsFormatted = String(track.artists || '').replace(/;/g, ', ')}
 				{@const rawIds = String(track.artist_ids || '').split(';').map((s) => s.trim()).filter(Boolean)}
 				{@const rawNames = String(track.artists || '').split(';').map((s) => s.trim()).filter(Boolean)}
-				{@const firstArtistId = rawIds[0] || ''}
-				{@const firstArtistName = rawNames[0] || artistsFormatted}
+				{@const targetArtist = pickTargetArtist(rawIds, rawNames, artistsFormatted)}
+				{@const firstArtistId = targetArtist.id}
+				{@const firstArtistName = targetArtist.name}
 				{@const yearTxt = track.release_year ? String(Math.floor(Number(track.release_year))) : ''}
 				{@const popTxt = track.popularity != null && !isNaN(Number(track.popularity)) ? `Pop ${Math.round(Number(track.popularity))}/100` : 'Underground'}
 				{@const scorePct = Math.round(Number(track.collab_score ?? 0) * 100)}
@@ -1329,12 +1396,15 @@
      ========================================================================= -->
 {#if syncModalOpen}
 	<div
-		class="fixed inset-0 bg-black/85 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 z-50 transition-opacity overflow-y-auto"
-		onclick={() => (syncModalOpen = false)}
+		class="fixed inset-0 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 z-50 transition-opacity overflow-y-auto"
+		style="padding-top: max(1.5rem, calc(env(safe-area-inset-top, 0px) + 1.25rem)); padding-bottom: max(1.5rem, calc(env(safe-area-inset-bottom, 0px) + 1.25rem));"
+		onclick={() => {
+			if (!isGistLoading) syncModalOpen = false;
+		}}
 		role="presentation"
 	>
 		<div
-			class="glass-panel w-full max-w-lg p-5 sm:p-6 flex flex-col gap-4 sm:gap-5 border border-[#FF1744]/30 rounded-t-3xl sm:rounded-3xl max-h-[90dvh] overflow-y-auto shadow-2xl my-auto"
+			class="glass-panel w-full max-w-lg p-5 sm:p-6 flex flex-col gap-4 sm:gap-5 border border-[#FF1744]/30 rounded-3xl max-h-[85dvh] sm:max-h-[90dvh] overflow-y-auto shadow-2xl m-auto"
 			onclick={(e) => e.stopPropagation()}
 			onkeydown={(e) => e.stopPropagation()}
 			role="dialog"
@@ -1344,11 +1414,13 @@
 			<div class="flex items-center justify-between pb-3 border-b border-white/10 sticky top-0 bg-[#0d070b]/95 backdrop-blur-md z-10 -mx-1 px-1">
 				<div class="flex items-center gap-2">
 					<span class="material-icons text-[#FF1744] text-xl">sync</span>
-					<h3 class="text-base sm:text-lg font-bold text-white">Synchronisation & Mode Hybride</h3>
+					<h3 class="text-base sm:text-lg font-bold text-white">Synchronisation</h3>
 				</div>
 				<button
 					type="button"
-					onclick={() => (syncModalOpen = false)}
+					onclick={() => {
+			if (!isGistLoading) syncModalOpen = false;
+		}}
 					class="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/10 cursor-pointer"
 				>
 					<span class="material-icons text-base">close</span>
@@ -1358,19 +1430,19 @@
 			<!-- Statut de synchronisation -->
 			<div class="bg-black/40 border border-white/5 rounded-2xl p-4 flex flex-col gap-2 text-xs">
 				<div class="flex items-center justify-between">
-					<span class="text-neutral-400">Statut Réseau :</span>
+					<span class="text-neutral-400">Statut :</span>
 					<span class="font-bold flex items-center gap-1.5 {backendOnline ? 'text-emerald-400' : 'text-amber-400'}">
 						<span class="w-2 h-2 rounded-full {backendOnline ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}"></span>
-						{backendOnline ? 'Connecté au serveur Python (PC)' : 'Mode Autonome PWA (iOS)'}
+						{backendOnline ? 'Connecté au PC' : 'Mode Web autonome'}
 					</span>
 				</div>
 				<div class="flex items-center justify-between">
-					<span class="text-neutral-400">Titres stockés dans l'iPhone (IndexedDB) :</span>
+					<span class="text-neutral-400">Titres en mémoire :</span>
 					<span class="font-bold text-white">{dataset.length}</span>
 				</div>
 				<div class="flex items-center justify-between">
-					<span class="text-neutral-400">Avis enregistrés :</span>
-					<span class="font-bold text-[#FF4569]">{likedList.length} 👍 · {dislikedList.length} 👎</span>
+					<span class="text-neutral-400">Historique avis :</span>
+					<span class="font-bold text-[#FF4569]">{likedList.length} graines · {dislikedList.length} bannis</span>
 				</div>
 			</div>
 
@@ -1379,7 +1451,7 @@
 				<div class="flex items-center justify-between">
 					<div class="flex items-center gap-2">
 						<span class="material-icons text-sm text-[#FF4569]">cloud_sync</span>
-						<span class="font-bold text-white">Synchro Cloud Automatique (Gist)</span>
+						<span class="font-bold text-white">Synchro Cloud (Gist)</span>
 					</div>
 					{#if gistConfig}
 						<span class="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-400 bg-emerald-950/60 border border-emerald-500/30 px-2 py-0.5 rounded-full">
@@ -1393,7 +1465,7 @@
 
 				{#if gistConfig}
 					<p class="text-neutral-300 text-[11px] leading-relaxed">
-						Chaque 👍 et 👎 est automatiquement envoyé sur ton Gist secret. À l'ouverture de l'app sur PC ou téléphone, tes avis se fusionnent tout seuls.
+						Synchronisation automatique de tes avis entre PC et téléphone via GitHub Gist.
 					</p>
 					<div class="flex items-center justify-between text-[11px] bg-white/5 px-3 py-2 rounded-xl text-neutral-300">
 						<div class="flex items-center gap-2">
@@ -1432,41 +1504,54 @@
 					</button>
 				{:else}
 					<p class="text-neutral-300 text-[11px] leading-relaxed">
-						Synchronise tes avis en temps réel entre téléphone et PC sans jamais laisser ton ordi allumé. Colle un token GitHub avec permission <code class="text-rose-300 font-mono">gist</code> :
+						Synchronise tes avis entre PC et téléphone sans laisser ton ordi allumé. Renseigne un token GitHub avec permission <code class="text-rose-300 font-mono">gist</code> :
 					</p>
-					<div class="flex flex-col gap-2">
+					<form
+						class="flex flex-col gap-2"
+						onsubmit={(e) => {
+							e.preventDefault();
+							handleConnectGist();
+						}}
+					>
 						<input
 							type="password"
 							placeholder="Token GitHub (ghp_... ou github_pat_...)"
 							bind:value={gistInputToken}
-							class="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-[#FF1744]"
+							autocapitalize="off"
+							autocorrect="off"
+							spellcheck="false"
+							autocomplete="off"
+							class="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-base sm:text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-[#FF1744]"
 						/>
 						<input
 							type="text"
 							placeholder="Gist ID existant (optionnel si tu en as déjà un)"
 							bind:value={gistInputId}
-							class="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-[#FF1744]"
+							autocapitalize="off"
+							autocorrect="off"
+							spellcheck="false"
+							autocomplete="off"
+							class="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/10 text-base sm:text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-[#FF1744]"
 						/>
 						{#if gistError}
 							<div class="text-[11px] text-rose-400 font-medium">{gistError}</div>
 						{/if}
 						<button
-							type="button"
+							type="submit"
 							disabled={isGistLoading}
-							onclick={handleConnectGist}
 							class="px-3 py-2.5 rounded-xl red-glow-btn text-xs font-bold text-white flex items-center justify-center gap-2 cursor-pointer mt-1"
 						>
 							<span class="material-icons text-sm {isGistLoading ? 'animate-spin' : ''}">cloud_upload</span>
 							<span>{isGistLoading ? 'Connexion en cours...' : 'Connecter / Créer le Gist'}</span>
 						</button>
-					</div>
+					</form>
 				{/if}
 			</div>
 
 			<!-- Explications et boutons d'action manuels -->
 			<div class="flex flex-col gap-3">
 				<p class="text-[11px] text-neutral-400 leading-relaxed">
-					Alternative manuelle : exporte ou importe directement le fichier <code class="text-[#FF4569]">spotmatt_bundle.json</code>.
+					Alternative manuelle : fichier <code class="text-[#FF4569]">spotmatt_bundle.json</code>.
 				</p>
 
 				<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
@@ -1477,7 +1562,7 @@
 						class="px-4 py-3 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-white flex items-center justify-center gap-2 transition-all cursor-pointer"
 					>
 						<span class="material-icons text-[#FF4569] text-base">download</span>
-						<span>Exporter l'archive (.json)</span>
+						<span>Exporter l'archive</span>
 					</button>
 
 					<!-- Importer un bundle -->
@@ -1487,7 +1572,7 @@
 						class="px-4 py-3 rounded-2xl red-glow-btn text-xs font-bold text-white flex items-center justify-center gap-2 cursor-pointer"
 					>
 						<span class="material-icons text-base">upload_file</span>
-						<span>Importer un bundle (.json)</span>
+						<span>Importer un bundle</span>
 					</button>
 					<input
 						type="file"

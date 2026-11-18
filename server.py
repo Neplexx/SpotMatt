@@ -126,18 +126,44 @@ def fetch_spotify_profile(saved_tracks_limit: int = 100) -> tuple[dict, list[dic
         return {"display_name": "Mode Hors-Ligne"}, [], set()
 
 
-def ensure_initial_data() -> None:
-    if not STATE["loaded"]:
-        STATE["df_custom"] = load_custom_api_dataset()
+def _refresh_live_profile_and_gist() -> None:
+    try:
         me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=100)
         STATE["me"] = me
         STATE["user_tracks"] = user_tracks
         STATE["known_artists"] = known_artists
-        STATE["loaded"] = True
+    except Exception:
+        pass
+    try:
+        feedback.sync_gist()
+    except Exception:
+        pass
+
+
+def ensure_initial_data() -> None:
+    if STATE["loaded"]:
+        return
+    STATE["df_custom"] = load_custom_api_dataset()
+    if config.PROFILE_CACHE_FILE.exists():
         try:
-            feedback.sync_gist()
+            saved = json.loads(config.PROFILE_CACHE_FILE.read_text(encoding="utf-8"))
+            STATE["me"] = saved.get("me", {})
+            STATE["user_tracks"] = saved.get("user_tracks", [])
+            STATE["known_artists"] = set(saved.get("known_artists", []))
+            STATE["loaded"] = True
+            threading.Thread(target=_refresh_live_profile_and_gist, daemon=True).start()
+            return
         except Exception:
             pass
+    me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=100)
+    STATE["me"] = me
+    STATE["user_tracks"] = user_tracks
+    STATE["known_artists"] = known_artists
+    STATE["loaded"] = True
+    try:
+        feedback.sync_gist()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +183,8 @@ class MergeFeedbackRequest(BaseModel):
     liked: dict[str, str] = {}
     disliked: dict[str, str] = {}
     history: list[dict[str, Any]] = []
+    updated_at: dict[str, int | float] = {}
+    removed: dict[str, int | float] = {}
 
 
 class GistSyncRequest(BaseModel):
@@ -227,16 +255,31 @@ def get_bundle() -> dict[str, Any]:
     df = STATE["df_custom"]
     dataset_records = [_clean_record(r) for r in df.to_dict(orient="records")] if not df.empty else []
     fb_state = feedback._load()
+    edges_records: list[dict[str, Any]] = []
+    if config.EDGES_CSV.exists():
+        try:
+            edges_df = pd.read_csv(config.EDGES_CSV)
+            cols = [c for c in ("source", "artist", "weight") if c in edges_df.columns]
+            if cols:
+                edges_records = [_clean_record(r) for r in edges_df[cols].to_dict(orient="records")]
+        except Exception:
+            edges_records = []
 
-    return {
+    bundle: dict[str, Any] = {
         "version": 1,
         "exported_at": datetime.now().isoformat(),
         "dataset": dataset_records,
+        "edges": edges_records,
         "feedback": fb_state,
         "profile": STATE["me"],
         "user_tracks": STATE["user_tracks"],
         "known_artists": sorted(list(STATE["known_artists"])),
     }
+    tok = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    gid = (os.getenv("SPOTMATT_GIST_ID") or "").strip()
+    if tok and gid:
+        bundle["gist_config"] = {"token": tok, "gist_id": gid}
+    return bundle
 
 
 # ---------------------------------------------------------------------------
@@ -415,12 +458,22 @@ def crawl_status_endpoint() -> dict[str, Any]:
 WEB_BUILD_DIR = ROOT_DIR / "web" / "build"
 if WEB_BUILD_DIR.exists() and (WEB_BUILD_DIR / "index.html").exists():
     app.mount("/_app", StaticFiles(directory=WEB_BUILD_DIR / "_app"), name="_app")
+    app.mount("/SpotMatt/_app", StaticFiles(directory=WEB_BUILD_DIR / "_app"), name="spotmatt_app")
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
-        requested_file = WEB_BUILD_DIR / full_path
-        if full_path and requested_file.is_file():
+        clean_path = full_path
+        if clean_path == "SpotMatt":
+            clean_path = ""
+        elif clean_path.startswith("SpotMatt/"):
+            clean_path = clean_path.removeprefix("SpotMatt/")
+        clean_path = clean_path.lstrip("/")
+
+        requested_file = WEB_BUILD_DIR / clean_path
+        if clean_path and requested_file.is_file():
             return FileResponse(requested_file)
+        if clean_path.endswith((".js", ".css", ".png", ".webmanifest", ".enc")):
+            raise HTTPException(status_code=404, detail="Asset not found")
         return FileResponse(WEB_BUILD_DIR / "index.html")
 
 

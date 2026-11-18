@@ -1,5 +1,8 @@
-import type { FeedbackState } from './recommender';
+import { get, set, del } from 'idb-keyval';
+import { mergeFeedbackStates, type FeedbackState } from './recommender';
 import { saveFeedback } from './storage';
+
+export { mergeFeedbackStates };
 
 const GIST_TOKEN_KEY = 'spotmatt_gist_token';
 const GIST_ID_KEY = 'spotmatt_gist_id';
@@ -10,37 +13,93 @@ export interface GistConfig {
 	gistId: string;
 }
 
+export function cleanGistId(raw: string): string {
+	const trimmed = raw.trim();
+	if (!trimmed) return '';
+	const urlMatch = trimmed.match(/gist\.github\.com\/(?:[^/\s?#]+\/)?([a-f0-9]{16,64})/i);
+	if (urlMatch) return urlMatch[1];
+	return trimmed.replace(/\s+/g, '');
+}
+
 export function getGistConfig(): GistConfig | null {
 	if (typeof localStorage === 'undefined') return null;
-	const token = localStorage.getItem(GIST_TOKEN_KEY)?.trim();
-	const gistId = localStorage.getItem(GIST_ID_KEY)?.trim();
-	if (!token || !gistId) return null;
-	return { token, gistId };
+	try {
+		const token = localStorage.getItem(GIST_TOKEN_KEY)?.trim();
+		const gistId = localStorage.getItem(GIST_ID_KEY)?.trim();
+		if (!token || !gistId) return null;
+		return { token, gistId };
+	} catch {
+		return null;
+	}
+}
+
+export async function loadGistConfig(): Promise<GistConfig | null> {
+	const fromLs = getGistConfig();
+	if (fromLs) return fromLs;
+
+	try {
+		const [idbToken, idbId] = await Promise.all([
+			get<string>(GIST_TOKEN_KEY),
+			get<string>(GIST_ID_KEY)
+		]);
+		const token = idbToken?.trim();
+		const gistId = idbId?.trim();
+		if (!token || !gistId) return null;
+
+		if (typeof localStorage !== 'undefined') {
+			try {
+				localStorage.setItem(GIST_TOKEN_KEY, token);
+				localStorage.setItem(GIST_ID_KEY, gistId);
+			} catch {
+				// Ignore localStorage quota/privacy errors
+			}
+		}
+		return { token, gistId };
+	} catch {
+		return null;
+	}
 }
 
 export function saveGistConfig(token: string, gistId: string): void {
-	if (typeof localStorage === 'undefined') return;
-	localStorage.setItem(GIST_TOKEN_KEY, token.trim());
-	localStorage.setItem(GIST_ID_KEY, gistId.trim());
+	const cleanToken = token.replace(/\s+/g, '');
+	const cleanId = cleanGistId(gistId);
+	if (typeof localStorage !== 'undefined') {
+		try {
+			localStorage.setItem(GIST_TOKEN_KEY, cleanToken);
+			localStorage.setItem(GIST_ID_KEY, cleanId);
+		} catch {
+			// Ignore localStorage quota/privacy errors
+		}
+	}
+	set(GIST_TOKEN_KEY, cleanToken).catch(() => {});
+	set(GIST_ID_KEY, cleanId).catch(() => {});
 }
 
 export function clearGistConfig(): void {
-	if (typeof localStorage === 'undefined') return;
-	localStorage.removeItem(GIST_TOKEN_KEY);
-	localStorage.removeItem(GIST_ID_KEY);
+	if (typeof localStorage !== 'undefined') {
+		try {
+			localStorage.removeItem(GIST_TOKEN_KEY);
+			localStorage.removeItem(GIST_ID_KEY);
+		} catch {
+			// Ignore localStorage errors
+		}
+	}
+	del(GIST_TOKEN_KEY).catch(() => {});
+	del(GIST_ID_KEY).catch(() => {});
 }
 
 /**
  * Configure la liaison avec un Gist GitHub.
  * Si un ID existant est fourni, vérifie son existence.
- * Sinon, crée automatiquement un Gist secret avec le feedback actuel.
+ * Sinon, cherche un Gist existant contenant `spotmatt_feedback.json`, ou en crée un nouveau.
  */
 export async function setupGist(
 	token: string,
 	existingGistId?: string,
 	currentFeedback?: FeedbackState
 ): Promise<{ gistId: string; isNew: boolean }> {
-	const cleanToken = token.trim();
+	const cleanToken = token.replace(/\s+/g, '');
+	const cleanId = existingGistId ? cleanGistId(existingGistId) : '';
 	const headers: Record<string, string> = {
 		Accept: 'application/vnd.github+json',
 		Authorization: `Bearer ${cleanToken}`,
@@ -48,14 +107,36 @@ export async function setupGist(
 		'Content-Type': 'application/json'
 	};
 
-	if (existingGistId && existingGistId.trim()) {
-		const id = existingGistId.trim();
-		const res = await fetch(`https://api.github.com/gists/${id}`, { headers });
+	if (cleanId) {
+		const res = await fetch(`https://api.github.com/gists/${cleanId}`, { headers });
 		if (!res.ok) {
 			throw new Error(`Gist introuvable ou token GitHub invalide (code ${res.status}).`);
 		}
-		saveGistConfig(cleanToken, id);
-		return { gistId: id, isNew: false };
+		saveGistConfig(cleanToken, cleanId);
+		return { gistId: cleanId, isNew: false };
+	}
+
+	// Cherche si un Gist contenant spotmatt_feedback.json existe déjà sur le compte
+	try {
+		const listRes = await fetch('https://api.github.com/gists?per_page=100', {
+			headers,
+			cache: 'no-cache'
+		});
+		if (listRes.ok) {
+			const gists = (await listRes.json()) as Array<{
+				id: string;
+				files?: Record<string, unknown>;
+			}>;
+			const existing = gists.find(
+				(g) => g.files && Object.prototype.hasOwnProperty.call(g.files, GIST_FILENAME)
+			);
+			if (existing?.id) {
+				saveGistConfig(cleanToken, existing.id);
+				return { gistId: existing.id, isNew: false };
+			}
+		}
+	} catch {
+		// En cas d'erreur réseau sur la liste, on tente la création ci-dessous
 	}
 
 	// Création automatique d'un nouveau Gist secret
@@ -88,50 +169,6 @@ export async function setupGist(
 	const newId = data.id as string;
 	saveGistConfig(cleanToken, newId);
 	return { gistId: newId, isNew: true };
-}
-
-/**
- * Fusionne local et remote (les avis les plus complets et l'historique sans doublon).
- */
-export function mergeFeedbackStates(
-	local: FeedbackState,
-	remote: Partial<FeedbackState>
-): { merged: FeedbackState; changed: boolean } {
-	const remoteLiked = remote.liked || {};
-	const remoteDisliked = remote.disliked || {};
-
-	const mergedLiked = { ...remoteLiked, ...(local.liked || {}) };
-	const mergedDisliked = { ...remoteDisliked, ...(local.disliked || {}) };
-
-	// Cohérence : exclut de disliked tout ce qui est dans liked
-	for (const k of Object.keys(mergedLiked)) {
-		delete mergedDisliked[k];
-	}
-
-	const seen = new Set<string>();
-	const mergedHistory = [...(local.history || []), ...(remote.history || [])].filter((h) => {
-		const k = JSON.stringify(h);
-		if (seen.has(k)) return false;
-		seen.add(k);
-		return true;
-	});
-
-	const merged: FeedbackState = {
-		liked: mergedLiked,
-		disliked: mergedDisliked,
-		history: mergedHistory
-	};
-
-	const remoteLikedCount = Object.keys(remoteLiked).length;
-	const remoteDislikedCount = Object.keys(remoteDisliked).length;
-	const remoteHistCount = (remote.history || []).length;
-
-	const changed =
-		Object.keys(mergedLiked).length !== remoteLikedCount ||
-		Object.keys(mergedDisliked).length !== remoteDislikedCount ||
-		mergedHistory.length !== remoteHistCount;
-
-	return { merged, changed };
 }
 
 /**
@@ -174,7 +211,7 @@ export async function pushFeedbackToGist(state: FeedbackState, cfg?: GistConfig)
 export async function syncGist(
 	localFeedback: FeedbackState
 ): Promise<{ merged: FeedbackState; changed: boolean } | null> {
-	const config = getGistConfig();
+	const config = await loadGistConfig();
 	if (!config) return null;
 
 	const headers = {
@@ -216,11 +253,13 @@ export async function syncGist(
 // Débounceur pour ne pas spammer l'API GitHub quand l'utilisateur clique vite
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 export function debouncedPushToGist(state: FeedbackState, delay = 1200): void {
-	const config = getGistConfig();
-	if (!config) return;
-
 	if (pushTimer) clearTimeout(pushTimer);
 	pushTimer = setTimeout(() => {
-		pushFeedbackToGist(state).catch((e) => console.warn('Debounced Gist push failed:', e));
+		const sync = async () => {
+			const cfg = getGistConfig() || (await loadGistConfig());
+			if (!cfg) return;
+			await pushFeedbackToGist(state, cfg);
+		};
+		sync().catch((e) => console.warn('Debounced Gist push failed:', e));
 	}, delay);
 }

@@ -27,11 +27,14 @@ export interface FeedbackState {
 	liked: Record<string, string>; // artist_id -> artist_name
 	disliked: Record<string, string>; // artist_id -> artist_name
 	history: Array<Record<string, any>>;
+	updated_at?: Record<string, number>; // artist_id -> epoch ms
+	removed?: Record<string, number>; // artist_id -> epoch ms
 }
 
 export interface Edge {
 	source: string;
 	artist: string;
+	weight?: number;
 }
 
 export interface FilterOptions {
@@ -135,20 +138,29 @@ export function applyFeedback(
 			}
 		}
 	}
+	for (const dName of dislikedNames) {
+		boostedSources.delete(dName);
+	}
 
 	// 3. Application des multiplicateurs sur le score collaboratif
+	const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	const toArtistRegex = (name: string) =>
+		new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escapeRegex(name)}(?:$|[^\\p{L}\\p{N}_])`, 'iu');
+	const dislikedRegexes = Array.from(dislikedNames).filter(Boolean).map(toArtistRegex);
+	const boostedRegexes = Array.from(boostedSources).filter(Boolean).map(toArtistRegex);
+
 	return unratedTracks.map((t) => {
 		const context = `${t.why || ''} ${t.track_genre || ''}`.toLowerCase();
 		let multiplier = 1.0;
 
-		for (const dName of dislikedNames) {
-			if (context.includes(dName)) {
+		for (const re of dislikedRegexes) {
+			if (re.test(context)) {
 				multiplier *= 0.7;
 			}
 		}
 
-		for (const bSrc of boostedSources) {
-			if (context.includes(bSrc)) {
+		for (const re of boostedRegexes) {
+			if (re.test(context)) {
 				multiplier *= 1.12;
 			}
 		}
@@ -281,4 +293,102 @@ export function fuseAndFilterRecommendations(
 		...c.track,
 		hybrid_score: c.track.collab_score
 	}));
+}
+
+function canonicalRecord(rec?: Record<string, unknown>): string {
+	const obj = rec || {};
+	const sorted: Record<string, unknown> = {};
+	for (const k of Object.keys(obj).sort()) {
+		sorted[k] = obj[k];
+	}
+	return JSON.stringify(sorted);
+}
+
+/**
+ * Fusionne local et remote par horodatage (`updated_at` / `removed`).
+ * En cas d'égalité de timestamp, l'état local prime sur le distant.
+ */
+export function mergeFeedbackStates(
+	local: FeedbackState,
+	remote: Partial<FeedbackState>
+): { merged: FeedbackState; changed: boolean } {
+	const locLiked = local.liked || {};
+	const locDisliked = local.disliked || {};
+	const locRemoved = local.removed || {};
+	const locUpdated = local.updated_at || {};
+
+	const remLiked = remote.liked || {};
+	const remDisliked = remote.disliked || {};
+	const remRemoved = remote.removed || {};
+	const remUpdated = remote.updated_at || {};
+
+	const mergedLiked: Record<string, string> = {};
+	const mergedDisliked: Record<string, string> = {};
+	const mergedRemoved: Record<string, number> = {};
+	const mergedUpdatedAt: Record<string, number> = {};
+
+	const allIds = new Set<string>([
+		...Object.keys(locLiked),
+		...Object.keys(locDisliked),
+		...Object.keys(locRemoved),
+		...Object.keys(remLiked),
+		...Object.keys(remDisliked),
+		...Object.keys(remRemoved)
+	]);
+
+	for (const aid of allIds) {
+		const locHas = aid in locLiked || aid in locDisliked || aid in locRemoved;
+		const remHas = aid in remLiked || aid in remDisliked || aid in remRemoved;
+		const tLoc = locUpdated[aid] ?? locRemoved[aid] ?? 0;
+		const tRem = remUpdated[aid] ?? remRemoved[aid] ?? 0;
+
+		const useLocal = locHas && (!remHas || tLoc >= tRem);
+		if (useLocal) {
+			if (aid in locLiked) {
+				mergedLiked[aid] = locLiked[aid];
+			} else if (aid in locDisliked) {
+				mergedDisliked[aid] = locDisliked[aid];
+			} else {
+				mergedRemoved[aid] = locRemoved[aid];
+			}
+			if (aid in locUpdated || tLoc > 0) {
+				mergedUpdatedAt[aid] = tLoc;
+			}
+		} else {
+			if (aid in remLiked) {
+				mergedLiked[aid] = remLiked[aid];
+			} else if (aid in remDisliked) {
+				mergedDisliked[aid] = remDisliked[aid];
+			} else {
+				mergedRemoved[aid] = remRemoved[aid];
+			}
+			if (aid in remUpdated || tRem > 0) {
+				mergedUpdatedAt[aid] = tRem;
+			}
+		}
+	}
+
+	const seen = new Set<string>();
+	const mergedHistory = [...(local.history || []), ...(remote.history || [])].filter((h) => {
+		const k = JSON.stringify(h);
+		if (seen.has(k)) return false;
+		seen.add(k);
+		return true;
+	});
+
+	const merged: FeedbackState = {
+		liked: mergedLiked,
+		disliked: mergedDisliked,
+		history: mergedHistory,
+		updated_at: mergedUpdatedAt,
+		removed: mergedRemoved
+	};
+
+	const changed =
+		canonicalRecord(merged.liked) !== canonicalRecord(remote.liked) ||
+		canonicalRecord(merged.disliked) !== canonicalRecord(remote.disliked) ||
+		canonicalRecord(merged.removed) !== canonicalRecord(remote.removed) ||
+		merged.history.length !== (remote.history || []).length;
+
+	return { merged, changed };
 }

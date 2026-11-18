@@ -3,12 +3,14 @@
  * Permet à l'application de fonctionner 100% hors-ligne sur iPhone PWA avec un dataset complet.
  */
 import { get, set, del } from 'idb-keyval';
-import type { FeedbackState, Track } from './recommender';
+import { mergeFeedbackStates, type Edge, type FeedbackState, type Track } from './recommender';
+import { loadGistConfig, saveGistConfig } from './gistSync';
 
 export interface SpotMattBundle {
 	version: number;
 	exported_at: string;
 	dataset: Track[];
+	edges?: Edge[];
 	feedback: FeedbackState;
 	profile: {
 		display_name?: string;
@@ -17,6 +19,7 @@ export interface SpotMattBundle {
 	};
 	user_tracks: Array<{ track_id: string; [key: string]: any }>;
 	known_artists: string[];
+	gist_config?: { token?: string; gist_id?: string };
 }
 
 /** Copie JSON pure : IndexedDB ne sait pas cloner les proxies `$state` de Svelte 5. */
@@ -24,6 +27,7 @@ const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v ?? null));
 
 const KEYS = {
 	DATASET: 'spotmatt_dataset',
+	EDGES: 'spotmatt_edges',
 	FEEDBACK: 'spotmatt_feedback',
 	PROFILE: 'spotmatt_profile',
 	USER_TRACKS: 'spotmatt_user_tracks',
@@ -44,6 +48,20 @@ export async function loadDataset(): Promise<Track[]> {
 	}
 }
 
+export async function saveEdges(edges: Edge[]): Promise<void> {
+	await set(KEYS.EDGES, plain(edges));
+}
+
+export async function loadEdges(): Promise<Edge[]> {
+	try {
+		const data = await get<Edge[]>(KEYS.EDGES);
+		return Array.isArray(data) ? data : [];
+	} catch (e) {
+		console.warn('Erreur lecture edges idb-keyval:', e);
+		return [];
+	}
+}
+
 export async function saveFeedback(feedback: FeedbackState): Promise<void> {
 	await set(KEYS.FEEDBACK, plain(feedback));
 }
@@ -55,13 +73,15 @@ export async function loadFeedback(): Promise<FeedbackState> {
 			return {
 				liked: data.liked || {},
 				disliked: data.disliked || {},
-				history: Array.isArray(data.history) ? data.history : []
+				history: Array.isArray(data.history) ? data.history : [],
+				updated_at: data.updated_at || {},
+				removed: data.removed || {}
 			};
 		}
 	} catch (e) {
 		console.warn('Erreur lecture feedback idb-keyval:', e);
 	}
-	return { liked: {}, disliked: {}, history: [] };
+	return { liked: {}, disliked: {}, history: [], updated_at: {}, removed: {} };
 }
 
 export async function saveProfileData(
@@ -102,20 +122,25 @@ export async function loadProfileData(): Promise<{
  * Crée et télécharge le fichier `spotmatt_bundle.json` pour transfert PC -> iPhone.
  */
 export async function exportBundle(): Promise<void> {
-	const [dataset, feedback, { profile, userTracks, knownArtists }] = await Promise.all([
-		loadDataset(),
-		loadFeedback(),
-		loadProfileData()
-	]);
+	const [dataset, edges, feedback, { profile, userTracks, knownArtists }, gistCfg] =
+		await Promise.all([
+			loadDataset(),
+			loadEdges(),
+			loadFeedback(),
+			loadProfileData(),
+			loadGistConfig()
+		]);
 
 	const bundle: SpotMattBundle = {
 		version: 1,
 		exported_at: new Date().toISOString(),
 		dataset,
+		edges,
 		feedback,
 		profile,
 		user_tracks: userTracks,
-		known_artists: knownArtists
+		known_artists: knownArtists,
+		...(gistCfg ? { gist_config: { token: gistCfg.token, gist_id: gistCfg.gistId } } : {})
 	};
 
 	const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -134,7 +159,7 @@ export async function exportBundle(): Promise<void> {
  */
 export async function importBundle(file: File): Promise<SpotMattBundle> {
 	const text = await file.text();
-	return applyBundle(JSON.parse(text) as Partial<SpotMattBundle>);
+	return applyBundle(JSON.parse(text) as Partial<SpotMattBundle>, true);
 }
 
 /** Applique un bundle déjà parsé (import manuel ou synchro automatique). */
@@ -145,24 +170,18 @@ export async function applyBundle(parsed: Partial<SpotMattBundle>, mergeFeedback
 	}
 
 	const dataset = parsed.dataset;
+	const edges = Array.isArray(parsed.edges) ? parsed.edges : [];
 	let feedback: FeedbackState = {
 		liked: parsed.feedback?.liked || {},
 		disliked: parsed.feedback?.disliked || {},
-		history: Array.isArray(parsed.feedback?.history) ? parsed.feedback.history : []
+		history: Array.isArray(parsed.feedback?.history) ? parsed.feedback.history : [],
+		updated_at: parsed.feedback?.updated_at || {},
+		removed: parsed.feedback?.removed || {}
 	};
 	if (mergeFeedback) {
-		// Fusion : les avis faits localement (téléphone) priment et ne sont jamais perdus
+		// Fusion horodatée : l'état local prime en cas d'égalité
 		const local = await loadFeedback();
-		const seen = new Set<string>();
-		const history = [...feedback.history, ...(local.history || [])].filter((h) => {
-			const k = JSON.stringify(h);
-			return seen.has(k) ? false : (seen.add(k), true);
-		});
-		feedback = {
-			liked: { ...feedback.liked, ...(local.liked || {}) },
-			disliked: { ...feedback.disliked, ...(local.disliked || {}) },
-			history
-		};
+		feedback = mergeFeedbackStates(local, feedback).merged;
 	}
 	const profile = parsed.profile || {};
 	const userTracks = Array.isArray(parsed.user_tracks) ? parsed.user_tracks : [];
@@ -170,14 +189,20 @@ export async function applyBundle(parsed: Partial<SpotMattBundle>, mergeFeedback
 
 	await Promise.all([
 		saveDataset(dataset),
+		saveEdges(edges),
 		saveFeedback(feedback),
 		saveProfileData(profile, userTracks, knownArtists)
 	]);
+
+	if (parsed.gist_config?.token && parsed.gist_config?.gist_id) {
+		saveGistConfig(parsed.gist_config.token, parsed.gist_config.gist_id);
+	}
 
 	return {
 		version: parsed.version || 1,
 		exported_at: parsed.exported_at || new Date().toISOString(),
 		dataset,
+		edges,
 		feedback,
 		profile,
 		user_tracks: userTracks,

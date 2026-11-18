@@ -35,8 +35,7 @@ _RE_ENGLISH_TITLE = re.compile(
     r"city|street|alone|broken|fall|falling|high|low|new|old|true|false|real|fake|dead|kill|pain|heaven|"
     r"hell|god|devil|black|white|red|blue|gold|money|cash|king|queen|walk|run|fly|cry|smile|kiss|touch|"
     r"hold|let|go|come|take|make|give|keep|play|game|over|under|into|without|about|after|before|again|"
-    r"only|just|now|here|there|up|off|cold|hot|sweet|fast|slow|deep|free|wild|crazy|mad|sad|happy|"
-    r"angolo|buio|notte|amore|vida|noche)\b",
+    r"only|just|now|here|there|up|off|cold|hot|sweet|fast|slow|deep|free|wild|crazy|mad|sad|happy)\b",
     re.IGNORECASE,
 )
 
@@ -58,12 +57,25 @@ def _infer_scene_language(track_name: str, album_name: str, tags: list[str] | No
         return detected
     if tags:
         joined_tags = " ".join(tags).lower()
-        if any(k in joined_tags for k in ("french", "francais", "français", "france", "rap francais")):
+        if any(k in joined_tags for k in ("french", "francais", "français", "france", "rap francais", "chanson")):
             return "Français 🇫🇷"
         if any(k in joined_tags for k in ("japanese", "j-pop", "j-rock")):
             return "Japonais 🇯🇵"
         if any(k in joined_tags for k in ("korean", "k-pop")):
             return "Coréen 🇰🇷"
+        if "russian" in joined_tags:
+            return "Russe / Slave 🇷🇺"
+        if any(k in joined_tags for k in ("arabic", "persian")):
+            return "Arabe / Persan 🌍"
+        if any(k in joined_tags for k in ("indian", "bollywood", "hindi")):
+            return "Indien 🇮🇳"
+        if any(k in joined_tags for k in ("chinese", "mandopop", "cantopop", "c-pop")):
+            return "Chinois 🇨🇳"
+        if any(
+            k in joined_tags
+            for k in ("english", "uk", "usa", "american", "british", "spanish", "latin", "italian", "german")
+        ):
+            return "Anglais / International 🇬🇧"
     if re.search(r"[éèêëàâùûîïôœæçÉÈÊËÀÂÙÛÎÏÔŒÆÇ]", combined) or _RE_FRENCH_TITLE.search(combined):
         return "Français 🇫🇷"
     return "Anglais / International 🇬🇧" if _RE_ENGLISH_TITLE.search(combined) else "Français 🇫🇷"
