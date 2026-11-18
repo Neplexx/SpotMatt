@@ -16,11 +16,34 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
+  const isFontOrigin =
+    url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com';
+
   // Jamais d'interception des appels API Python
   if (url.pathname.startsWith('/api/') || url.pathname === '/api') return;
-  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (request.method !== 'GET') return;
+  if (url.origin !== self.location.origin && !isFontOrigin) return;
   // Ne jamais gérer le SW lui-même
-  if (url.pathname === '/sw.js') return;
+  if (url.pathname.endsWith('/sw.js')) return;
+
+  // Cache-first pour les polices Google Fonts (Outfit & Material Icons) hors-ligne
+  if (isFontOrigin) {
+    event.respondWith(
+      caches.match(request).then((cached) => {
+        if (cached) return cached;
+        return fetch(request)
+          .then((res) => {
+            if (res && (res.status === 200 || res.type === 'opaque')) {
+              const clone = res.clone();
+              caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => {});
+            }
+            return res;
+          })
+          .catch(() => Response.error());
+      })
+    );
+    return;
+  }
 
   // Network-first : toujours la version fraîche, cache seulement en secours hors-ligne
   event.respondWith(
