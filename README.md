@@ -33,14 +33,16 @@ L'application existe sous deux formes qui partagent la même logique :
 
 1. **Crawl** : à partir de ton profil Spotify, SpotMatt récupère tes artistes/titres, puis explore les artistes liés (1er et 2ᵈ degré), enrichis par Last.fm.
 2. **Dataset** : tout est stocké localement dans `data/` (jamais publié sur Git).
-3. **Recommandations** : un mélange hybride (`hybrid_mixer`) fusionne les sources et filtre ce que tu connais déjà.
-4. **Feedback** : chaque 👍/👎 ajuste les scores des artistes/genres similaires et masque les titres rejetés.
-5. **Synchro PC → téléphone** : le PC exporte `spotmatt_bundle.json`, la PWA l'importe dans son IndexedDB.
+3. **Recommandations** : un mélange hybride (`hybrid_mixer`) fusionne les sources, filtre ce que tu connais déjà et ré-ordonne en temps réel via les arêtes du graphe (`edges`) et les préférences de langue.
+4. **Feedback** : chaque 👍/👎 ajuste les scores des artistes/genres similaires (matching exact Unicode) et masque les titres rejetés.
+5. **Synchro PC ↔ téléphone** : deux modes complémentaires :
+   - **Automatique (Cloud)** : via un **Gist secret GitHub** (fusion horodatée sans perte, gestion des suppressions).
+   - **Manuelle / Hors-ligne** : via `dataset.enc` (chiffré sur GitHub Pages) et l'export/import `spotmatt_bundle.json` dans IndexedDB.
 
 ```
-PC (Python)  ──bundle JSON──▶  PWA téléphone (hors-ligne)
-   ▲ crawl Spotify/Last.fm            │ 👍/👎 stockés en local
-   └──────────── export des avis ◀────┘
+PC (Python)  ──dataset.enc / bundle──▶  PWA téléphone (hors-ligne)
+   ▲                                           │ 👍/👎 stockés en IndexedDB
+   └────── GitHub Gist secret (ou bundle) ◀────┘
 ```
 
 ## Prérequis
@@ -84,6 +86,8 @@ SPOTIPY_CLIENT_ID="..."
 SPOTIPY_CLIENT_SECRET="..."
 SPOTIPY_REDIRECT_URI="http://127.0.0.1:8888/callback"
 LASTFM_API_KEY="..."        # optionnel
+GITHUB_TOKEN="ghp_..."      # optionnel (synchro Gist côté serveur + auto-config UI)
+SPOTMATT_GIST_ID="..."      # optionnel (ID du Gist secret existant)
 ```
 
 > ⚠️ `.env`, `data/` et `.cache*` sont ignorés par Git : tes secrets et données restent chez toi.
@@ -165,24 +169,25 @@ Pour synchroniser automatiquement vos likes et dislikes (👍 / 👎) entre le t
 
 #### 2. Lier le premier appareil (ex. votre PC)
 1. Dans SpotMatt, ouvrez la modale **📲 Sync / JSON**.
-2. Dans la section **Synchro Cloud Automatique (Gist)** :
-   * Collez votre token GitHub.
-   * Laissez le champ Gist ID vide.
+2. Dans la section **Synchro Cloud (Gist)** :
+   * Collez votre token GitHub (`ghp_...` ou `github_pat_...`).
+   * Laissez le champ **Gist ID** vide (ou collez un ID / URL de Gist existant).
 3. Cliquez sur **Connecter / Créer le Gist**.
-4. SpotMatt crée un Gist secret dédié (`spotmatt_feedback.json`) et affiche :
-   `Gist ID : 638927b4...611a [📋 Copier]`.
+4. SpotMatt détecte automatiquement un Gist `spotmatt_feedback.json` déjà présent sur votre compte (ou en crée un nouveau s'il n'existe pas) et affiche l'ID avec un bouton **📋 Copier**.
 5. Cliquez sur **Copier** pour placer l'ID complet dans votre presse-papiers.
 
 #### 3. Connecter votre téléphone
 1. Sur votre téléphone, ouvrez la PWA SpotMatt puis la modale **📲 Sync / JSON**.
-2. Collez votre **Token GitHub** et collez le **Gist ID** copié à l'étape précédente.
-3. Cliquez sur **Connecter**.
+2. Collez votre **Token GitHub** (le **Gist ID** est optionnel : s'il est laissé vide, SpotMatt retrouvera automatiquement `spotmatt_feedback.json`).
+3. Cliquez sur **Connecter / Créer le Gist**.
+
+> 💡 La configuration Gist est persistée à la fois dans `localStorage` et `IndexedDB` pour résister aux purges de cache mobile (iOS). Elle est aussi incluse dans les exports `spotmatt_bundle.json`.
 
 #### 4. Fonctionnement au quotidien
-* **À chaque vote (👍 / 👎)** : L'avis est enregistré immédiatement dans le téléphone (IndexedDB), puis envoyé automatiquement au Gist secret en tâche de fond (requête groupée avec anti-rebond).
-* **Au lancement de l'application** : SpotMatt interroge le Gist secret et fusionne automatiquement les avis de tous vos appareils (les doublons et conflits sont résolus sans perte d'historique).
-* **Optionnel (PC)** : Vous pouvez également inscrire `GITHUB_TOKEN="ghp_..."` et `SPOTMATT_GIST_ID="..."` dans votre fichier `.env` pour que le serveur Python synchronise le fichier local `data/feedback.json` dès son démarrage.
-* **Alternative manuelle** : L'import / export direct du fichier `spotmatt_bundle.json` reste toujours accessible si vous préférez ne pas utiliser de compte GitHub.
+* **À chaque vote (👍 / 👎) ou export de playlist** : L'avis est enregistré immédiatement en local (`IndexedDB`), puis envoyé automatiquement au Gist secret en tâche de fond (requête groupée avec anti-rebond).
+* **Au lancement de l'application** : SpotMatt interroge le Gist secret et fusionne automatiquement les avis de tous vos appareils via leur horodatage (`updated_at`) et les suppressions (`removed`), évitant les conflits et la réapparition d'avis supprimés.
+* **Configuration PC via `.env`** : Renseigner `GITHUB_TOKEN` (ou `GH_TOKEN`) et `SPOTMATT_GIST_ID` dans `.env` permet au serveur Python de synchroniser `data/feedback.json` au démarrage et de pré-configurer automatiquement l'interface PC via `/api/bundle`.
+* **Alternative manuelle** : L'import / export du fichier `spotmatt_bundle.json` (avec fusion automatique des avis) reste toujours accessible sans compte GitHub.
 
 > Limites sur le téléphone : crawler, export de playlist Spotify et OAuth nécessitent le serveur PC. Les navigateurs mobiles bloquent aussi les appels `https → http://127.0.0.1`, d'où le passage par le bundle JSON.
 
@@ -205,7 +210,7 @@ SpotMatt/
 ├── scripts/               # Lanceur Windows (spotmatt://)
 ├── web/                   # PWA SvelteKit
 │   ├── src/routes/        # Page principale
-│   ├── src/lib/           # recommender.ts, storage.ts (IndexedDB)
+│   ├── src/lib/           # recommender.ts, storage.ts (IndexedDB), gistSync.ts
 │   ├── static/            # sw.js, manifest, icônes
 │   └── scripts/deploy.mjs # npm run deploy
 └── data/                  # Dataset local (ignoré par Git)
@@ -216,6 +221,7 @@ SpotMatt/
 | Symptôme | Solution |
 |----------|----------|
 | « Mode Hors-Ligne » sur PC | Le serveur n'est pas lancé : `uv run python server.py` ou bouton **🖥️ Lancer le serveur PC** |
+| « Synchro Cloud (Gist) » reste sur *Non configuré* sur PC | Vérifie `GITHUB_TOKEN` et `SPOTMATT_GIST_ID` dans `.env` puis redémarre `server.py`, ou saisis le token dans la modale **📲 Sync / JSON** |
 | Ancienne version affichée / erreur de service worker | DevTools → Application → *Unregister* le SW, vider les données du site, `Ctrl+Shift+R` |
 | `spotmatt://` ne fait rien | Vérifie la clé `HKCU\Software\Classes\spotmatt` et que `uv` est dans le `PATH` |
 | Brave / Firefox bloquent `127.0.0.1` | Désactive les Shields pour le site / autorise l'accès au réseau local |
