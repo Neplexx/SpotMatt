@@ -195,7 +195,7 @@ export function fuseAndFilterRecommendations(
 
 	const {
 		min_popularity = 1,
-		max_popularity = 62,
+		max_popularity = 100,
 		allowed_languages = null,
 		max_per_artist = 1,
 		final_top_n = 30,

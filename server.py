@@ -288,7 +288,7 @@ def get_bundle() -> dict[str, Any]:
 @app.get("/api/recommendations")
 def get_recommendations(
     min_pop: int = 1,
-    max_pop: int = 62,
+    max_pop: int = 100,
     max_per_artist: int = 1,
     final_top_n: int = 30,
     languages: Optional[List[str]] = Query(default=None),

@@ -80,7 +80,7 @@
 	// Filtres de mixage (identiques à app.py)
 	let filters = $state({
 		languages: ['Français 🇫🇷', 'Anglais / International 🇬🇧'],
-		max_pop: 62,
+		max_pop: 100,
 		min_pop: 1,
 		max_per_artist: 1,
 		final_top_n: 30,
