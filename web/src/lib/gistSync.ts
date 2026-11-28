@@ -1,5 +1,5 @@
 import { get, set, del } from 'idb-keyval';
-import { mergeFeedbackStates, type FeedbackState } from './recommender';
+import { mergeFeedbackStates, type Edge, type FeedbackState, type Track } from './recommender';
 import { saveFeedback } from './storage';
 
 export { mergeFeedbackStates };
@@ -7,6 +7,17 @@ export { mergeFeedbackStates };
 const GIST_TOKEN_KEY = 'spotmatt_gist_token';
 const GIST_ID_KEY = 'spotmatt_gist_id';
 const GIST_FILENAME = 'spotmatt_feedback.json';
+const GIST_BUNDLE_FILENAME = 'spotmatt_bundle.json';
+
+export interface GistCatalog {
+	version: number;
+	exported_at: string;
+	dataset: Track[];
+	edges?: Edge[];
+	profile?: { display_name?: string; id?: string; [key: string]: any };
+	user_tracks?: Array<{ track_id: string; [key: string]: any }>;
+	known_artists?: string[];
+}
 
 export interface GistConfig {
 	token: string;
@@ -96,7 +107,8 @@ export function clearGistConfig(): void {
 export async function setupGist(
 	token: string,
 	existingGistId?: string,
-	currentFeedback?: FeedbackState
+	currentFeedback?: FeedbackState,
+	currentCatalog?: GistCatalog | null
 ): Promise<{ gistId: string; isNew: boolean }> {
 	const cleanToken = token.replace(/\s+/g, '');
 	const cleanId = existingGistId ? cleanGistId(existingGistId) : '';
@@ -140,18 +152,25 @@ export async function setupGist(
 	}
 
 	// Création automatique d'un nouveau Gist secret
+	const files: Record<string, { content: string }> = {
+		[GIST_FILENAME]: {
+			content: JSON.stringify(
+				currentFeedback || { liked: {}, disliked: {}, history: [] },
+				null,
+				2
+			)
+		}
+	};
+	if (currentCatalog && currentCatalog.dataset.length > 0) {
+		files[GIST_BUNDLE_FILENAME] = {
+			content: JSON.stringify(currentCatalog)
+		};
+	}
+
 	const payload = {
 		description: 'SpotMatt — Synchronisation Feedback (Secret)',
 		public: false,
-		files: {
-			[GIST_FILENAME]: {
-				content: JSON.stringify(
-					currentFeedback || { liked: {}, disliked: {}, history: [] },
-					null,
-					2
-				)
-			}
-		}
+		files
 	};
 
 	const res = await fetch('https://api.github.com/gists', {
@@ -172,9 +191,13 @@ export async function setupGist(
 }
 
 /**
- * Envoie l'état au Gist GitHub.
+ * Envoie les fichiers modifiés (avis et/ou catalogue) au Gist GitHub.
  */
-export async function pushFeedbackToGist(state: FeedbackState, cfg?: GistConfig): Promise<void> {
+export async function pushFeedbackToGist(
+	state: FeedbackState,
+	cfg?: GistConfig,
+	catalog?: GistCatalog | null
+): Promise<void> {
 	const config = cfg || getGistConfig();
 	if (!config) return;
 
@@ -185,13 +208,20 @@ export async function pushFeedbackToGist(state: FeedbackState, cfg?: GistConfig)
 		'Content-Type': 'application/json'
 	};
 
+	const files: Record<string, { content: string }> = {
+		[GIST_FILENAME]: {
+			content: JSON.stringify(state, null, 2)
+		}
+	};
+	if (catalog && catalog.dataset.length > 0) {
+		files[GIST_BUNDLE_FILENAME] = {
+			content: JSON.stringify(catalog)
+		};
+	}
+
 	const payload = {
 		description: 'SpotMatt — Synchronisation Feedback (Secret)',
-		files: {
-			[GIST_FILENAME]: {
-				content: JSON.stringify(state, null, 2)
-			}
-		}
+		files
 	};
 
 	const res = await fetch(`https://api.github.com/gists/${config.gistId}`, {
@@ -205,12 +235,35 @@ export async function pushFeedbackToGist(state: FeedbackState, cfg?: GistConfig)
 	}
 }
 
+async function readGistFileJson<T>(file: any): Promise<T | null> {
+	if (!file) return null;
+	try {
+		if (file.truncated && file.raw_url) {
+			const rawRes = await fetch(file.raw_url, { cache: 'no-cache' });
+			if (rawRes.ok) return (await rawRes.json()) as T;
+		}
+		if (file.content) {
+			return JSON.parse(file.content) as T;
+		}
+	} catch (e) {
+		console.warn('Erreur lecture fichier Gist:', e);
+	}
+	return null;
+}
+
 /**
- * Récupère le Gist, fusionne avec le local, pousse les ajouts locaux vers le Gist, et sauvegarde en IndexedDB.
+ * Récupère le Gist, fusionne les avis et synchronise le catalogue (dataset + graphe) entre PC et téléphone.
  */
 export async function syncGist(
-	localFeedback: FeedbackState
-): Promise<{ merged: FeedbackState; changed: boolean } | null> {
+	localFeedback: FeedbackState,
+	localCatalog?: GistCatalog | null,
+	options?: { pushCatalog?: boolean }
+): Promise<{
+	merged: FeedbackState;
+	changed: boolean;
+	remoteCatalog: GistCatalog | null;
+	pushedCatalog: boolean;
+} | null> {
 	const config = await loadGistConfig();
 	if (!config) return null;
 
@@ -229,25 +282,44 @@ export async function syncGist(
 	}
 
 	const data = await res.json();
-	const file = data.files?.[GIST_FILENAME];
-	let remoteFeedback: Partial<FeedbackState> = {};
-	if (file && file.content) {
-		try {
-			remoteFeedback = JSON.parse(file.content);
-		} catch (e) {
-			console.warn('Erreur JSON du fichier Gist:', e);
-		}
-	}
+	const remoteFeedback =
+		(await readGistFileJson<Partial<FeedbackState>>(data.files?.[GIST_FILENAME])) || {};
+	const remoteBundle = await readGistFileJson<GistCatalog>(data.files?.[GIST_BUNDLE_FILENAME]);
 
 	const { merged, changed } = mergeFeedbackStates(localFeedback, remoteFeedback);
 
-	if (changed) {
-		// Le local avait des votes non présents sur le Gist -> on met à jour le Gist
-		await pushFeedbackToGist(merged, config);
+	const hasLocalCatalog = !!localCatalog && Array.isArray(localCatalog.dataset) && localCatalog.dataset.length > 0;
+	const hasRemoteCatalog = !!remoteBundle && Array.isArray(remoteBundle.dataset) && remoteBundle.dataset.length > 0;
+
+	const shouldPushCatalog =
+		hasLocalCatalog &&
+		(!hasRemoteCatalog ||
+			!!options?.pushCatalog ||
+			(!!localCatalog?.exported_at &&
+				(!remoteBundle?.exported_at || localCatalog.exported_at > remoteBundle.exported_at)));
+
+	let remoteCatalogToApply: GistCatalog | null = null;
+	if (
+		!shouldPushCatalog &&
+		hasRemoteCatalog &&
+		(!hasLocalCatalog ||
+			(!!remoteBundle?.exported_at &&
+				(!localCatalog?.exported_at || remoteBundle.exported_at > localCatalog.exported_at)))
+	) {
+		remoteCatalogToApply = remoteBundle;
+	}
+
+	if (changed || shouldPushCatalog) {
+		await pushFeedbackToGist(merged, config, shouldPushCatalog ? localCatalog : null);
 	}
 
 	await saveFeedback(merged);
-	return { merged, changed };
+	return {
+		merged,
+		changed,
+		remoteCatalog: remoteCatalogToApply,
+		pushedCatalog: shouldPushCatalog
+	};
 }
 
 // Débounceur pour ne pas spammer l'API GitHub quand l'utilisateur clique vite

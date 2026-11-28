@@ -135,7 +135,7 @@ def _refresh_live_profile_and_gist() -> None:
     except Exception:
         pass
     try:
-        feedback.sync_gist()
+        feedback.sync_gist(bundle=get_bundle())
     except Exception:
         pass
 
@@ -161,7 +161,7 @@ def ensure_initial_data() -> None:
     STATE["known_artists"] = known_artists
     STATE["loaded"] = True
     try:
-        feedback.sync_gist()
+        feedback.sync_gist(bundle=get_bundle())
     except Exception:
         pass
 

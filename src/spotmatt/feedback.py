@@ -216,8 +216,12 @@ def merge_feedback(incoming: dict) -> dict:
         return merged
 
 
-def sync_gist(token: str | None = None, gist_id: str | None = None) -> dict:
-    """Synchronise l'état de feedback local avec un Gist GitHub secret."""
+def sync_gist(
+    token: str | None = None,
+    gist_id: str | None = None,
+    bundle: dict | None = None,
+) -> dict:
+    """Synchronise l'état de feedback (et optionnellement le catalogue) avec un Gist GitHub secret."""
     tok = token or os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
     gid = gist_id or os.getenv("SPOTMATT_GIST_ID")
     if not tok or not gid:
@@ -234,34 +238,62 @@ def sync_gist(token: str | None = None, gist_id: str | None = None) -> dict:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            file_info = data.get("files", {}).get("spotmatt_feedback.json", {})
+            files_map = data.get("files", {})
+            file_info = files_map.get("spotmatt_feedback.json", {})
             content = file_info.get("content")
-            if content:
-                remote_state = json.loads(content)
-                merged = merge_feedback(remote_state)
-                if (
-                    merged.get("liked") != (remote_state.get("liked") or {})
-                    or merged.get("disliked") != (remote_state.get("disliked") or {})
-                    or merged.get("removed") != (remote_state.get("removed") or {})
-                    or len(merged.get("history", [])) != len(remote_state.get("history") or [])
-                ):
-                    patch_payload = json.dumps({
-                        "description": "SpotMatt — Synchronisation Feedback (Secret)",
-                        "files": {
-                            "spotmatt_feedback.json": {
-                                "content": json.dumps(merged, ensure_ascii=False, indent=2)
-                            }
-                        },
-                    }).encode("utf-8")
-                    patch_req = urllib.request.Request(
-                        url,
-                        data=patch_payload,
-                        headers={**headers, "Content-Type": "application/json"},
-                        method="PATCH",
-                    )
-                    with urllib.request.urlopen(patch_req, timeout=10):
-                        pass
-                return merged
+            remote_state = json.loads(content) if content else {}
+            merged = merge_feedback(remote_state) if remote_state else _load()
+
+            patch_files: dict[str, dict[str, str]] = {}
+            if (
+                not content
+                or merged.get("liked") != (remote_state.get("liked") or {})
+                or merged.get("disliked") != (remote_state.get("disliked") or {})
+                or merged.get("removed") != (remote_state.get("removed") or {})
+                or len(merged.get("history", [])) != len(remote_state.get("history") or [])
+            ):
+                patch_files["spotmatt_feedback.json"] = {
+                    "content": json.dumps(merged, ensure_ascii=False, indent=2)
+                }
+
+            if bundle and isinstance(bundle.get("dataset"), list) and len(bundle["dataset"]) > 0:
+                remote_bundle_info = files_map.get("spotmatt_bundle.json", {})
+                remote_bundle_content = remote_bundle_info.get("content")
+                should_push_bundle = not remote_bundle_content
+                if remote_bundle_content and not remote_bundle_info.get("truncated"):
+                    try:
+                        rb = json.loads(remote_bundle_content)
+                        should_push_bundle = len(rb.get("dataset") or []) != len(bundle["dataset"])
+                    except Exception:
+                        should_push_bundle = True
+                if should_push_bundle:
+                    catalog_payload = {
+                        "version": bundle.get("version", 1),
+                        "exported_at": bundle.get("exported_at"),
+                        "dataset": bundle["dataset"],
+                        "edges": bundle.get("edges", []),
+                        "profile": bundle.get("profile", {}),
+                        "user_tracks": bundle.get("user_tracks", []),
+                        "known_artists": bundle.get("known_artists", []),
+                    }
+                    patch_files["spotmatt_bundle.json"] = {
+                        "content": json.dumps(catalog_payload, ensure_ascii=False)
+                    }
+
+            if patch_files:
+                patch_payload = json.dumps({
+                    "description": "SpotMatt — Synchronisation Feedback (Secret)",
+                    "files": patch_files,
+                }).encode("utf-8")
+                patch_req = urllib.request.Request(
+                    url,
+                    data=patch_payload,
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="PATCH",
+                )
+                with urllib.request.urlopen(patch_req, timeout=15):
+                    pass
+            return merged
     except Exception as e:
         print(f"[SpotMatt] Erreur synchro Gist Python: {e}")
     return _load()

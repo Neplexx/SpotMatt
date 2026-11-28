@@ -11,6 +11,7 @@
 	import {
 		exportBundle,
 		importBundle,
+		applyBundle,
 		syncPublishedDataset,
 		loadDataset,
 		loadEdges,
@@ -30,6 +31,7 @@
 		syncGist,
 		mergeFeedbackStates,
 		debouncedPushToGist,
+		type GistCatalog,
 		type GistConfig
 	} from '../lib/gistSync';
 
@@ -173,6 +175,56 @@
 	// =========================================================================
 	// SYNCHRONISATION INITIALE & CYCLE DE VIE
 	// =========================================================================
+	const CATALOG_EXPORTED_AT_KEY = 'spotmatt_catalog_exported_at';
+	const GIST_PUSHED_SIG_KEY = 'spotmatt_gist_pushed_sig';
+
+	function getCatalogSignature(): string {
+		return `${dataset.length}:${edges.length}:${knownArtists.length}:${userTracks.length}`;
+	}
+
+	function buildLocalCatalog(): GistCatalog | null {
+		if (!dataset || dataset.length === 0) return null;
+		let exportedAt = '';
+		if (typeof localStorage !== 'undefined') {
+			try {
+				exportedAt = localStorage.getItem(CATALOG_EXPORTED_AT_KEY) || '';
+			} catch {
+				// Ignore localStorage errors
+			}
+		}
+		return {
+			version: 1,
+			exported_at: exportedAt || new Date().toISOString(),
+			dataset,
+			edges,
+			profile: { display_name: profileName },
+			user_tracks: userTracks,
+			known_artists: knownArtists
+		};
+	}
+
+	async function applyRemoteCatalog(remote: GistCatalog, mergedFeedback: FeedbackState) {
+		const applied = await applyBundle(
+			{
+				...remote,
+				feedback: mergedFeedback
+			},
+			false
+		);
+		dataset = applied.dataset;
+		edges = applied.edges || [];
+		userTracks = applied.user_tracks;
+		knownArtists = applied.known_artists;
+		profileName = applied.profile?.display_name || applied.profile?.id || profileName;
+		if (typeof localStorage !== 'undefined' && remote.exported_at) {
+			try {
+				localStorage.setItem(CATALOG_EXPORTED_AT_KEY, remote.exported_at);
+			} catch {
+				// Ignore localStorage errors
+			}
+		}
+	}
+
 	async function initApp() {
 		// 1. Charge d'abord l'état persistant IndexedDB (immédiat pour PWA hors-ligne)
 		try {
@@ -214,16 +266,23 @@
 			}
 		}
 
-		// 1c. Synchro auto des avis avec le Gist GitHub secret (si configuré)
+		// 1c. Synchro auto des avis et du catalogue avec le Gist GitHub secret (si configuré)
 		gistConfig = await loadGistConfig();
 		if (gistConfig) {
 			gistInputToken = gistConfig.token;
 			gistInputId = gistConfig.gistId;
 			try {
-				const gRes = await syncGist(feedbackState);
+				const gRes = await syncGist(feedbackState, buildLocalCatalog());
 				if (gRes) {
 					feedbackState = gRes.merged;
-					if (gRes.changed) {
+					if (gRes.remoteCatalog) {
+						await applyRemoteCatalog(gRes.remoteCatalog, gRes.merged);
+						showToast(
+							`☁️ Catalogue (${gRes.remoteCatalog.dataset.length} titres) et avis synchronisés !`,
+							'positive',
+							3000
+						);
+					} else if (gRes.changed) {
 						showToast('☁️ Avis synchronisés avec GitHub Gist', 'positive', 2500);
 					}
 				}
@@ -305,9 +364,26 @@
 					edges = bundle.edges;
 					await saveEdges(edges).catch((e) => console.warn('saveEdges:', e));
 				}
+				if (bundle.exported_at && typeof localStorage !== 'undefined') {
+					try {
+						localStorage.setItem(CATALOG_EXPORTED_AT_KEY, bundle.exported_at);
+					} catch {
+						// Ignore localStorage errors
+					}
+				}
 				if (!gistConfig && bundle.gist_config?.token && bundle.gist_config?.gist_id) {
 					saveGistConfig(bundle.gist_config.token, bundle.gist_config.gist_id);
 					gistConfig = await loadGistConfig();
+				}
+				if (gistConfig && dataset.length > 0 && typeof localStorage !== 'undefined') {
+					const sig = getCatalogSignature();
+					if (localStorage.getItem(GIST_PUSHED_SIG_KEY) !== sig) {
+						syncGist(feedbackState, buildLocalCatalog(), { pushCatalog: true })
+							.then((res) => {
+								if (res?.pushedCatalog) localStorage.setItem(GIST_PUSHED_SIG_KEY, sig);
+							})
+							.catch((e) => console.warn('Auto-push catalogue Gist:', e));
+					}
 				}
 			}
 		} catch (err) {
@@ -491,16 +567,26 @@
 		isGistLoading = true;
 		gistError = null;
 		try {
-			const res = await setupGist(gistInputToken, gistInputId, feedbackState);
+			const localCatalog = buildLocalCatalog();
+			const res = await setupGist(gistInputToken, gistInputId, feedbackState, localCatalog);
 			gistInputId = res.gistId;
 			gistConfig = await loadGistConfig();
 			showToast(
 				res.isNew ? '✨ Nouveau Gist secret créé et connecté !' : '🔗 Gist secret connecté !',
 				'positive'
 			);
-			const syncRes = await syncGist(feedbackState);
+			const syncRes = await syncGist(feedbackState, localCatalog, { pushCatalog: backendOnline });
 			if (syncRes) {
 				feedbackState = syncRes.merged;
+				if (syncRes.remoteCatalog) {
+					await applyRemoteCatalog(syncRes.remoteCatalog, syncRes.merged);
+					showToast(
+						`☁️ Catalogue (${syncRes.remoteCatalog.dataset.length} titres) récupéré depuis Gist !`,
+						'positive'
+					);
+				} else if (syncRes.pushedCatalog && typeof localStorage !== 'undefined') {
+					localStorage.setItem(GIST_PUSHED_SIG_KEY, getCatalogSignature());
+				}
 				if (backendOnline) {
 					fetch(`${API_BASE}/feedback/merge`, {
 						method: 'POST',
@@ -521,9 +607,26 @@
 		isGistLoading = true;
 		gistError = null;
 		try {
-			const res = await syncGist(feedbackState);
+			const res = await syncGist(feedbackState, buildLocalCatalog(), { pushCatalog: backendOnline });
 			if (res) {
 				feedbackState = res.merged;
+				if (res.remoteCatalog) {
+					await applyRemoteCatalog(res.remoteCatalog, res.merged);
+					showToast(
+						`✅ Gist synchronisé (${res.remoteCatalog.dataset.length} titres récupérés) !`,
+						'positive'
+					);
+				} else {
+					if (res.pushedCatalog && typeof localStorage !== 'undefined') {
+						localStorage.setItem(GIST_PUSHED_SIG_KEY, getCatalogSignature());
+					}
+					showToast(
+						res.pushedCatalog
+							? `✅ Catalogue (${dataset.length} titres) et avis envoyés sur Gist !`
+							: '✅ Synchronisation Gist réussie !',
+						'positive'
+					);
+				}
 				if (backendOnline) {
 					fetch(`${API_BASE}/feedback/merge`, {
 						method: 'POST',
@@ -531,7 +634,6 @@
 						body: JSON.stringify(feedbackState)
 					}).catch(() => {});
 				}
-				showToast('✅ Synchronisation Gist réussie !', 'positive');
 			}
 		} catch (err: any) {
 			gistError = err.message;
@@ -1465,7 +1567,7 @@
 
 				{#if gistConfig}
 					<p class="text-neutral-300 text-[11px] leading-relaxed">
-						Synchronisation automatique de tes avis entre PC et téléphone via GitHub Gist.
+						Synchronisation automatique de tes avis et de ton catalogue entre PC et téléphone via GitHub Gist.
 					</p>
 					<div class="flex items-center justify-between text-[11px] bg-white/5 px-3 py-2 rounded-xl text-neutral-300">
 						<div class="flex items-center gap-2">
@@ -1504,7 +1606,7 @@
 					</button>
 				{:else}
 					<p class="text-neutral-300 text-[11px] leading-relaxed">
-						Synchronise tes avis entre PC et téléphone sans laisser ton ordi allumé. Renseigne un token GitHub avec permission <code class="text-rose-300 font-mono">gist</code> :
+						Synchronise tes avis et ton catalogue entre PC et téléphone sans laisser ton ordi allumé. Renseigne un token GitHub avec permission <code class="text-rose-300 font-mono">gist</code> :
 					</p>
 					<form
 						class="flex flex-col gap-2"
