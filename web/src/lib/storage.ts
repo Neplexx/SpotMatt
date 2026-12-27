@@ -122,14 +122,12 @@ export async function loadProfileData(): Promise<{
  * Crée et télécharge le fichier `spotmatt_bundle.json` pour transfert PC -> iPhone.
  */
 export async function exportBundle(): Promise<void> {
-	const [dataset, edges, feedback, { profile, userTracks, knownArtists }, gistCfg] =
-		await Promise.all([
-			loadDataset(),
-			loadEdges(),
-			loadFeedback(),
-			loadProfileData(),
-			loadGistConfig()
-		]);
+	const [dataset, edges, feedback, { profile, userTracks, knownArtists }] = await Promise.all([
+		loadDataset(),
+		loadEdges(),
+		loadFeedback(),
+		loadProfileData()
+	]);
 
 	const bundle: SpotMattBundle = {
 		version: 1,
@@ -139,8 +137,7 @@ export async function exportBundle(): Promise<void> {
 		feedback,
 		profile,
 		user_tracks: userTracks,
-		known_artists: knownArtists,
-		...(gistCfg ? { gist_config: { token: gistCfg.token, gist_id: gistCfg.gistId } } : {})
+		known_artists: knownArtists
 	};
 
 	const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -245,16 +242,18 @@ async function decryptBundle(enc: { salt: string; iv: string; data: string }, pa
  * Retourne le bundle appliqué, `null` si rien de nouveau / aucun fichier publié.
  * Lève une erreur si le mot de passe est incorrect (il est alors oublié).
  */
-export async function syncPublishedDataset(url: string): Promise<SpotMattBundle | null> {
+export async function syncPublishedDataset(
+	url: string,
+	providedPassphrase?: string
+): Promise<SpotMattBundle | null> {
 	const res = await fetch(url, { cache: 'no-cache' }).catch(() => null);
 	if (!res || !res.ok) return null;
 	const enc = await res.json().catch(() => null);
 	if (!enc || !enc.data) return null;
-	if (localStorage.getItem(SYNCED_KEY) === enc.exported_at) return null;
+	if (!providedPassphrase && localStorage.getItem(SYNCED_KEY) === enc.exported_at) return null;
 
-	let pass = localStorage.getItem(PASS_KEY);
-	if (!pass) pass = window.prompt('Mot de passe du dataset SpotMatt (une seule fois) :');
-	if (!pass) return null;
+	const pass = providedPassphrase?.trim() || localStorage.getItem(PASS_KEY) || '';
+	if (!pass) throw new Error('PASSPHRASE_REQUIRED');
 
 	let bundle: Partial<SpotMattBundle>;
 	try {

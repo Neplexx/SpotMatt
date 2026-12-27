@@ -6,8 +6,13 @@
 		fuseAndFilterRecommendations,
 		type Edge,
 		type FeedbackState,
+		type RecommendationMode,
 		type Track
 	} from '../lib/recommender';
+	import { extractSources, extractTags } from '../lib/format';
+	import Icon from '../lib/components/Icon.svelte';
+	import TrackCard from '../lib/components/TrackCard.svelte';
+	import DiscoveryModal from '../lib/components/DiscoveryModal.svelte';
 	import {
 		exportBundle,
 		importBundle,
@@ -55,7 +60,8 @@
 		'Chinois 🇨🇳',
 		'Russe / Slave 🇷🇺',
 		'Indien 🇮🇳',
-		'Arabe / Persan 🌍'
+		'Arabe / Persan 🌍',
+		'Indéterminée'
 	];
 
 	// =========================================================================
@@ -70,12 +76,24 @@
 	let dataset = $state<Track[]>([]);
 	let edges = $state<Edge[]>([]);
 	let feedbackState = $state<FeedbackState>({
+		version: 2,
 		liked: {},
 		disliked: {},
+		liked_tracks: {},
+		disliked_tracks: {},
+		shown_at: {},
 		history: [],
 		updated_at: {},
 		removed: {}
 	});
+
+	let mode = $state<RecommendationMode>('balanced');
+	let diversify = $state(true);
+	let discoveryOpen = $state(false);
+	let syncStatus = $state<'synced' | 'pending' | 'error' | 'offline'>('offline');
+	let passphraseRequired = $state(false);
+	let passphraseInput = $state('');
+	let passphraseError = $state('');
 
 	// Filtres de mixage (identiques à app.py)
 	let filters = $state({
@@ -168,8 +186,19 @@
 			max_per_artist: filters.max_per_artist,
 			final_top_n: filters.final_top_n,
 			known_artists: knownArtists,
-			user_tracks: userTracks
+			user_tracks: userTracks,
+			mode,
+			diversify
 		});
+	});
+
+	let maxHybridScore = $derived.by(() => {
+		let m = 0;
+		for (const t of finalRecs) {
+			const s = Number(t.hybrid_score ?? t.collab_score ?? 0);
+			if (s > m) m = s;
+		}
+		return m || 1;
 	});
 
 	// =========================================================================
@@ -262,7 +291,12 @@
 					showToast(`✅ Dataset synchronisé (${dataset.length} titres)`, 'positive');
 				}
 			} catch (e: any) {
-				showToast(`❌ Synchro dataset : ${e.message}`, 'negative', 5000);
+				if (e?.message === 'PASSPHRASE_REQUIRED') {
+					passphraseRequired = true;
+					passphraseError = '';
+				} else {
+					showToast(`❌ Synchro dataset : ${e.message}`, 'negative', 5000);
+				}
 			}
 		}
 
@@ -325,9 +359,7 @@
 			if (status.profile && (status.profile.display_name || status.profile.id)) {
 				profileName = status.profile.display_name || status.profile.id;
 			}
-			if (status.known_artists) {
-				knownArtists = status.known_artists;
-			}
+			syncStatus = 'synced';
 
 			// Synchronise le feedback avec le serveur (fusion bidirectionnelle)
 			const fbRes = await fetch(`${API_BASE}/feedback`);
@@ -484,6 +516,93 @@
 				window.open(webUrl, '_blank');
 			}
 		}, 900);
+	}
+
+	async function handleTrackVerdict(track: Track, liked: boolean) {
+		const now = Date.now();
+		const artistIds = String(track.artist_ids || '').split(';').map((s) => s.trim()).filter(Boolean);
+		const sources = extractSources(track);
+		const tags = extractTags(track);
+		const entry = { artist_ids: artistIds, sources, tags, ts: now };
+
+		const newLikedTracks = { ...(feedbackState.liked_tracks || {}) };
+		const newDislikedTracks = { ...(feedbackState.disliked_tracks || {}) };
+		if (liked) {
+			newLikedTracks[track.track_id] = entry;
+			delete newDislikedTracks[track.track_id];
+		} else {
+			newDislikedTracks[track.track_id] = entry;
+			delete newLikedTracks[track.track_id];
+		}
+
+		feedbackState = {
+			...feedbackState,
+			version: 2,
+			liked_tracks: newLikedTracks,
+			disliked_tracks: newDislikedTracks
+		};
+		syncStatus = 'pending';
+		await saveFeedback(feedbackState);
+		debouncedPushToGist(feedbackState);
+		showToast(
+			liked ? `👍 ${track.track_name} apprécié` : `👎 Titre masqué (artiste conservé)`,
+			liked ? 'positive' : 'dark'
+		);
+		if (backendOnline) {
+			fetch(`${API_BASE}/feedback/track`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ track_id: track.track_id, liked, artist_ids: artistIds, sources, tags })
+			})
+				.then(() => { syncStatus = 'synced'; })
+				.catch(() => { syncStatus = 'error'; });
+		}
+	}
+
+	async function handleNewSelection() {
+		const now = Date.now();
+		const newShown = { ...(feedbackState.shown_at || {}) };
+		for (const t of finalRecs.slice(0, 10)) {
+			if (t.track_id) newShown[t.track_id] = now;
+		}
+		feedbackState = { ...feedbackState, version: 2, shown_at: newShown };
+		await saveFeedback(feedbackState);
+		debouncedPushToGist(feedbackState);
+		showToast('🔄 Nouvelle sélection générée', 'info', 2000);
+	}
+
+	function handleSelectMode(newMode: RecommendationMode) {
+		mode = newMode;
+		if (newMode === 'close') {
+			filters.max_pop = 100;
+		} else if (newMode === 'balanced') {
+			filters.max_pop = 75;
+		} else {
+			filters.max_pop = 45;
+		}
+	}
+
+	async function handlePassphraseSubmit(e: Event) {
+		e.preventDefault();
+		const pass = passphraseInput.trim();
+		if (!pass) return;
+		try {
+			const b = await syncPublishedDataset(resolve('/') + 'dataset.enc', pass);
+			if (b) {
+				dataset = b.dataset;
+				edges = b.edges || [];
+				feedbackState = b.feedback;
+				userTracks = b.user_tracks;
+				knownArtists = b.known_artists;
+				profileName = b.profile.display_name || b.profile.id || 'Mode Hors-Ligne';
+				passphraseRequired = false;
+				passphraseError = '';
+				passphraseInput = '';
+				showToast(`✅ Dataset déchiffré (${dataset.length} titres)`, 'positive');
+			}
+		} catch (err: any) {
+			passphraseError = err?.message || 'Mot de passe incorrect';
+		}
 	}
 
 	async function handleVerdict(artistId: string, artistName: string, liked: boolean) {
@@ -780,11 +899,12 @@
 	<header class="glass-panel w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between p-3.5 sm:px-6 sm:py-4 rounded-3xl sm:rounded-full gap-3 sm:gap-4">
 		<!-- Haut mobile / Gauche PC : Logo Studio SpotMatt -->
 		<div class="flex items-center gap-2.5 sm:gap-3.5 w-full sm:w-auto">
+	<!-- Logo + Actions -->
 			<div
 				class="w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shadow-lg flex-shrink-0"
 				style="background: linear-gradient(135deg, #FF1744, #D50032); box-shadow: 0 0 20px rgba(255,23,68,0.5);"
 			>
-				<span class="material-icons text-white text-[20px] sm:text-[24px]">graphic_eq</span>
+				<Icon name="music" size={20} class="text-white" />
 			</div>
 			<div class="flex flex-col">
 				<div class="flex items-center gap-1.5 sm:gap-2">
@@ -802,10 +922,10 @@
 		</div>
 
 		<!-- Bas mobile / Droite PC : Profil, Sync JSON PWA & Bouton Crawler -->
-		<div class="flex items-center gap-2 sm:gap-3 justify-between sm:justify-end w-full sm:w-auto">
+		<div class="flex flex-wrap items-center gap-2 sm:gap-3 justify-between sm:justify-end w-full sm:w-auto">
 			<!-- Badge profil -->
 			<div
-				class="text-[11px] sm:text-xs font-medium text-rose-100/90 bg-white/5 border border-white/10 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full flex items-center gap-2 min-w-0 flex-1 sm:flex-initial truncate"
+				class="text-[11px] sm:text-xs font-medium text-rose-100/90 bg-white/5 border border-white/10 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full flex items-center gap-2 w-full sm:w-auto min-w-0 truncate"
 			>
 				<span
 					class="w-2 h-2 rounded-full flex-shrink-0 {backendOnline ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-amber-400'}"
@@ -821,7 +941,7 @@
 					class="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/5 hover:bg-white/10 border border-[#FF1744]/40 text-xs font-bold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer flex-shrink-0"
 					title="Démarre le serveur Python local via le lanceur spotmatt://"
 				>
-					<span class="material-icons text-sm text-[#FF4569]">power_settings_new</span>
+					<Icon name="power" size={14} class="text-[#FF4569]" />
 					<span>Serveur PC</span>
 				</button>
 			{/if}
@@ -833,7 +953,7 @@
 				class="px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-rose-100 flex items-center gap-1.5 transition-all cursor-pointer flex-shrink-0"
 				title="Synchronisation et transfert de dataset"
 			>
-				<span class="material-icons text-sm text-[#FF4569]">cloud_sync</span>
+				<Icon name="sync" size={14} class="text-[#FF4569]" />
 				<span class="sm:hidden">Sync</span>
 				<span class="hidden sm:inline">Sync / JSON</span>
 			</button>
@@ -847,7 +967,7 @@
 					class="red-glow-btn px-4 sm:px-5 py-1.5 sm:py-2 text-xs font-bold flex items-center gap-2 cursor-pointer flex-shrink-0"
 					title="Relancer l’exploration"
 				>
-					<span class="material-icons text-sm {isCrawling ? 'animate-spin' : ''}">sync</span>
+					<Icon name="refresh" size={14} class={isCrawling ? 'animate-spin' : ''} />
 					<span>{isCrawling ? 'Exploration...' : 'Actualiser le graphe'}</span>
 				</button>
 			{/if}
@@ -870,6 +990,87 @@
 		</div>
 	{/if}
 
+	<!-- Champ mot de passe intégré (remplace window.prompt) -->
+	{#if passphraseRequired}
+		<div class="glass-panel w-full p-4 border border-amber-400/35 bg-amber-500/10">
+			<p class="text-xs font-semibold text-amber-200">
+				Dataset chiffré disponible : entrez le mot de passe (une seule fois).
+			</p>
+			<form class="mt-2.5 flex gap-2" onsubmit={handlePassphraseSubmit}>
+				<input
+					type="password"
+					bind:value={passphraseInput}
+					placeholder="Mot de passe du dataset"
+					class="min-h-11 flex-1 rounded-xl border border-white/15 bg-black/40 px-3 text-sm text-white outline-none focus:border-[#FF1744]"
+				/>
+				<button type="submit" class="red-glow-btn min-h-11 px-4 text-xs font-bold">Déchiffrer</button>
+			</form>
+			{#if passphraseError}
+				<p class="mt-1.5 text-xs text-rose-300">{passphraseError}</p>
+			{/if}
+		</div>
+	{/if}
+
+	<!-- Barre rapide : 3 modes + Mode Découverte + Nouvelle sélection -->
+	<section class="glass-panel w-full p-3.5 sm:px-5 sm:py-3.5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+		<div class="grid grid-cols-3 gap-1.5 sm:flex sm:gap-2" role="group" aria-label="Mode de recommandation">
+			{#each [
+				{ id: 'close', label: 'Proche' },
+				{ id: 'balanced', label: 'Équilibré' },
+				{ id: 'gems', label: 'Pépites rares' }
+			] as m}
+				<button
+					type="button"
+					onclick={() => handleSelectMode(m.id as RecommendationMode)}
+					aria-pressed={mode === m.id}
+					class="min-h-11 rounded-2xl border px-3 py-2 text-xs font-semibold transition cursor-pointer {mode === m.id
+						? 'border-[#FF1744]/70 bg-[#FF1744]/25 text-white shadow-[0_0_16px_rgba(255,23,68,0.25)]'
+						: 'border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white'}"
+				>
+					{m.label}
+				</button>
+			{/each}
+		</div>
+
+		<div class="flex flex-wrap items-center gap-2">
+			<button
+				type="button"
+				onclick={() => (discoveryOpen = true)}
+				disabled={finalRecs.length === 0}
+				class="red-glow-btn min-h-11 px-4 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+			>
+				<Icon name="spark" size={15} />
+				<span>Découverte</span>
+			</button>
+			<button
+				type="button"
+				onclick={handleNewSelection}
+				disabled={finalRecs.length === 0}
+				class="min-h-11 rounded-full border border-white/15 bg-white/5 px-3.5 text-xs font-semibold text-white/85 flex items-center gap-1.5 hover:bg-white/10 cursor-pointer disabled:opacity-45"
+			>
+				<Icon name="refresh" size={14} />
+				<span>Nouvelle sélection</span>
+			</button>
+			<span
+				class="rounded-full border px-2.5 py-1 text-[10px] font-semibold {syncStatus === 'synced'
+					? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-300'
+					: syncStatus === 'pending'
+						? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+						: syncStatus === 'error'
+							? 'border-rose-400/35 bg-rose-500/15 text-rose-300'
+							: 'border-white/10 bg-white/5 text-white/55'}"
+			>
+				{syncStatus === 'synced'
+					? 'Synchronisé'
+					: syncStatus === 'pending'
+						? 'En attente'
+						: syncStatus === 'error'
+							? 'Échec synchro'
+							: 'Hors-ligne'}
+			</span>
+		</div>
+	</section>
+
 	<!-- =====================================================================
 	     2. COMPTEURS BENTO (4 PILULES EXACTES)
 	     ===================================================================== -->
@@ -879,7 +1080,7 @@
 			<div class="flex items-center justify-between sm:hidden w-full mb-1">
 				<span class="text-[11px] font-semibold text-rose-200/70">Titres</span>
 				<div class="w-7 h-7 rounded-lg bg-[#FF1744]/15 border border-[#FF1744]/30 flex items-center justify-center flex-shrink-0">
-					<span class="material-icons text-[#FF1744] text-[15px]">album</span>
+					<Icon name="music" size={15} class="text-[#FF1744]" />
 				</div>
 			</div>
 			<div class="flex flex-col gap-0.5 min-w-0">
@@ -890,7 +1091,7 @@
 			<div
 				class="hidden sm:flex w-11 h-11 rounded-2xl bg-[#FF1744]/15 border border-[#FF1744]/30 items-center justify-center flex-shrink-0"
 			>
-				<span class="material-icons text-[#FF1744] text-[22px]">album</span>
+				<Icon name="music" size={22} class="text-[#FF1744]" />
 			</div>
 		</div>
 
@@ -899,7 +1100,7 @@
 			<div class="flex items-center justify-between sm:hidden w-full mb-1">
 				<span class="text-[11px] font-semibold text-rose-200/70">Découverts</span>
 				<div class="w-7 h-7 rounded-lg bg-[#FF1744]/15 border border-[#FF1744]/30 flex items-center justify-center flex-shrink-0">
-					<span class="material-icons text-[#FF1744] text-[15px]">hub</span>
+					<Icon name="radar" size={15} class="text-[#FF1744]" />
 				</div>
 			</div>
 			<div class="flex flex-col gap-0.5 min-w-0">
@@ -910,7 +1111,7 @@
 			<div
 				class="hidden sm:flex w-11 h-11 rounded-2xl bg-[#FF1744]/15 border border-[#FF1744]/30 items-center justify-center flex-shrink-0"
 			>
-				<span class="material-icons text-[#FF1744] text-[22px]">hub</span>
+				<Icon name="radar" size={22} class="text-[#FF1744]" />
 			</div>
 		</div>
 
@@ -919,7 +1120,7 @@
 			<div class="flex items-center justify-between sm:hidden w-full mb-1">
 				<span class="text-[11px] font-semibold text-rose-200/70">Connus exclus</span>
 				<div class="w-7 h-7 rounded-lg bg-[#FF1744]/15 border border-[#FF1744]/30 flex items-center justify-center flex-shrink-0">
-					<span class="material-icons text-[#FF1744] text-[15px]">shield</span>
+					<Icon name="check" size={15} class="text-[#FF1744]" />
 				</div>
 			</div>
 			<div class="flex flex-col gap-0.5 min-w-0">
@@ -930,7 +1131,7 @@
 			<div
 				class="hidden sm:flex w-11 h-11 rounded-2xl bg-[#FF1744]/15 border border-[#FF1744]/30 items-center justify-center flex-shrink-0"
 			>
-				<span class="material-icons text-[#FF1744] text-[22px]">shield</span>
+				<Icon name="check" size={22} class="text-[#FF1744]" />
 			</div>
 		</div>
 
@@ -939,7 +1140,7 @@
 			<div class="flex items-center justify-between sm:hidden w-full mb-1">
 				<span class="text-[11px] font-semibold text-rose-200/70">Graines ajoutées</span>
 				<div class="w-7 h-7 rounded-lg bg-[#FF1744]/15 border border-[#FF1744]/30 flex items-center justify-center flex-shrink-0">
-					<span class="material-icons text-[#FF1744] text-[15px]">favorite</span>
+					<Icon name="star" size={15} class="text-[#FF1744]" />
 				</div>
 			</div>
 			<div class="flex flex-col gap-0.5 min-w-0">
@@ -950,7 +1151,7 @@
 			<div
 				class="hidden sm:flex w-11 h-11 rounded-2xl bg-[#FF1744]/15 border border-[#FF1744]/30 items-center justify-center flex-shrink-0"
 			>
-				<span class="material-icons text-[#FF1744] text-[22px]">favorite</span>
+				<Icon name="star" size={22} class="text-[#FF1744]" />
 			</div>
 		</div>
 	</section>
@@ -962,7 +1163,7 @@
 		<!-- Header Console -->
 		<div class="w-full flex items-center justify-between flex-wrap gap-3">
 			<div class="flex items-center gap-2.5">
-				<span class="material-icons text-[#FF1744] text-[22px]">tune</span>
+				<Icon name="spark" size={22} class="text-[#FF1744]" />
 				<h2 class="text-base font-bold text-white tracking-tight">Console de filtrage</h2>
 			</div>
 
@@ -1081,9 +1282,7 @@
 				>
 					<div class="flex items-center justify-between text-xs text-rose-200/70">
 						<span>Langues autorisées</span>
-						<span class="material-icons text-sm text-[#FF4569]">
-							{langDropdownOpen ? 'expand_less' : 'expand_more'}
-						</span>
+						<Icon name="chevron_down" size={14} class="text-[#FF4569] transition-transform {langDropdownOpen ? 'rotate-180' : ''}" />
 					</div>
 					<div class="flex flex-wrap gap-1.5 min-h-[28px] items-center">
 						{#if filters.languages.length === 0}
@@ -1093,7 +1292,7 @@
 								<span class="lang-chip">
 									<span>{lang}</span>
 									<span
-										class="material-icons text-xs hover:text-white cursor-pointer ml-0.5"
+										class="inline-flex items-center hover:text-white cursor-pointer ml-0.5"
 										onclick={(e) => {
 											e.stopPropagation();
 											toggleLanguage(lang);
@@ -1101,8 +1300,9 @@
 										role="button"
 										tabindex="0"
 										onkeydown={(e) => e.key === 'Enter' && toggleLanguage(lang)}
+										aria-label="Retirer {lang}"
 									>
-										close
+										<Icon name="close" size={11} />
 									</span>
 								</span>
 							{/each}
@@ -1124,7 +1324,7 @@
 							>
 								<span>{lang}</span>
 								{#if isSelected}
-									<span class="material-icons text-xs text-[#FF4569]">check</span>
+									<Icon name="check" size={12} class="text-[#FF4569]" />
 								{/if}
 							</button>
 						{/each}
@@ -1161,7 +1361,7 @@
 						class="red-glow-btn px-4 sm:px-5 py-2.5 sm:py-3 text-xs font-bold flex items-center justify-center gap-2 cursor-pointer flex-1 sm:flex-initial"
 						title="Créer la playlist sur ton compte Spotify"
 					>
-						<span class="material-icons text-sm">headphones</span>
+						<Icon name="playlist" size={14} />
 						<span>{isExporting ? 'Création...' : 'Exporter vers Spotify'}</span>
 					</button>
 				</div>
@@ -1179,14 +1379,12 @@
 			class="w-full px-6 py-4 flex items-center justify-between text-left text-sm font-semibold text-rose-100 hover:text-white transition-colors cursor-pointer"
 		>
 			<div class="flex items-center gap-2">
-				<span class="material-icons text-[#FF1744] text-base">history</span>
+				<Icon name="refresh" size={16} class="text-[#FF1744]" />
 				<span>
 					Historique Avis ({likedList.length + dislikedList.length})
 				</span>
 			</div>
-			<span class="material-icons text-rose-200/60 text-sm transition-transform {historyOpen ? 'rotate-180' : ''}">
-				expand_more
-			</span>
+			<Icon name="chevron_down" size={14} class="text-rose-200/60 transition-transform {historyOpen ? 'rotate-180' : ''}" />
 		</button>
 
 		{#if historyOpen}
@@ -1224,7 +1422,7 @@
 										class="w-7 h-7 rounded-full flex items-center justify-center text-red-400 hover:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer"
 										title="Annuler cet avis"
 									>
-										<span class="material-icons text-base">delete_outline</span>
+										<Icon name="close" size={15} />
 									</button>
 								</div>
 							</div>
@@ -1258,7 +1456,7 @@
 		<!-- Conteneur des cartes de morceaux -->
 		{#if dataset.length === 0}
 			<div class="glass-panel w-full p-8 flex flex-col items-center justify-center gap-2 text-center">
-				<span class="material-icons text-[#FF1744] text-[36px]">sync_problem</span>
+				<Icon name="sync" size={34} class="text-[#FF1744]" />
 				<span class="text-base font-bold text-white">Dataset vide</span>
 				<span class="text-xs text-rose-200/60 max-w-md">
 					Synchronise ton catalogue via « Sync / JSON » ou connecte ton PC pour explorer.
@@ -1266,232 +1464,41 @@
 			</div>
 		{:else if finalRecs.length === 0}
 			<div class="glass-panel w-full p-8 flex flex-col items-center justify-center gap-2 text-center">
-				<span class="material-icons text-[#FF1744] text-[36px]">search_off</span>
+				<Icon name="radar" size={34} class="text-[#FF1744]" />
 				<span class="text-base font-bold text-white">Aucun titre ne correspond à ces filtres.</span>
 				<span class="text-xs text-rose-200/60">
 					Augmente légèrement le curseur « Popularité max » ou ajoute d'autres langues.
 				</span>
 			</div>
 		{:else}
-			{#each finalRecs as track, index}
-				{@const rank = index + 1}
-				{@const artistsFormatted = String(track.artists || '').replace(/;/g, ', ')}
+			{#each finalRecs as track, index (track.track_id)}
 				{@const rawIds = String(track.artist_ids || '').split(';').map((s) => s.trim()).filter(Boolean)}
 				{@const rawNames = String(track.artists || '').split(';').map((s) => s.trim()).filter(Boolean)}
-				{@const targetArtist = pickTargetArtist(rawIds, rawNames, artistsFormatted)}
-				{@const firstArtistId = targetArtist.id}
-				{@const firstArtistName = targetArtist.name}
-				{@const yearTxt = track.release_year ? String(Math.floor(Number(track.release_year))) : ''}
-				{@const popTxt = track.popularity != null && !isNaN(Number(track.popularity)) ? `Pop ${Math.round(Number(track.popularity))}/100` : 'Underground'}
-				{@const scorePct = Math.round(Number(track.collab_score ?? 0) * 100)}
-
-				<article class="track-card w-full p-3.5 md:px-5 md:py-3.5">
-					<!-- VERSION MOBILE (< md) : PARFAITEMENT ESPACÉE ET HIÉRARCHISÉE -->
-					<div class="flex flex-col gap-2.5 md:hidden w-full">
-						<!-- Ligne 1 : Rang + Pochette + Infos Titre + Bouton Play -->
-						<div class="flex items-center gap-3 w-full">
-							<span class="text-xs font-extrabold text-[#FF4569]/70 w-5 text-center flex-shrink-0">
-								{String(rank).padStart(2, '0')}
-							</span>
-
-							<div
-								class="flex items-center gap-3 flex-1 min-w-0 cursor-pointer"
-								onclick={() => openInSpotify(track.track_id, track.track_name)}
-								role="button"
-								tabindex="0"
-								onkeydown={(e) => e.key === 'Enter' && openInSpotify(track.track_id, track.track_name)}
-							>
-								{#if track.image && track.image !== 'nan'}
-									<img
-										src={track.image}
-										alt={track.track_name}
-										class="w-12 h-12 rounded-xl object-cover flex-shrink-0 shadow-md"
-										loading="lazy"
-									/>
-								{:else}
-									<div
-										class="w-12 h-12 rounded-xl bg-[#FF1744]/10 border border-[#FF1744]/20 flex items-center justify-center flex-shrink-0"
-									>
-										<span class="material-icons text-[#FF1744] text-[20px]">music_note</span>
-									</div>
-								{/if}
-
-								<div class="flex flex-col min-w-0 flex-1">
-									<div class="flex items-center gap-1.5 min-w-0">
-										<span class="text-sm font-bold text-white truncate hover:text-[#FF4569]">
-											{track.track_name}
-										</span>
-										{#if yearTxt}
-											<span class="text-[10px] font-semibold text-rose-200/60 bg-white/5 px-1.5 py-0.2 rounded-full flex-shrink-0">
-												{yearTxt}
-											</span>
-										{/if}
-									</div>
-									<span class="text-xs font-semibold text-[#FF4569] truncate">
-										{artistsFormatted}
-									</span>
-									{#if track.why || track.track_genre}
-										<span class="text-[11px] text-rose-100/50 truncate">
-											{track.why || track.track_genre}
-										</span>
-									{/if}
-								</div>
-							</div>
-
-							<!-- Bouton Play Spotify -->
-							<button
-								type="button"
-								onclick={() => openInSpotify(track.track_id, track.track_name)}
-								class="w-9 h-9 rounded-full flex items-center justify-center red-glow-btn flex-shrink-0 cursor-pointer shadow-md"
-								title="Écouter sur Spotify"
-							>
-								<span class="material-icons text-base">play_arrow</span>
-							</button>
-						</div>
-
-						<!-- Ligne 2 : Badges infos + Boutons 👍 / 👎 -->
-						<div class="flex items-center justify-between pt-2 border-t border-white/5 gap-2">
-							<div class="flex items-center gap-1.5 flex-wrap min-w-0">
-								<span class="text-[10px] font-extrabold bg-[#FF1744]/15 text-[#FF4569] border border-[#FF1744]/35 px-2.5 py-0.5 rounded-full flex-shrink-0">
-									Affinité {scorePct}%
-								</span>
-								{#if track.language}
-									<span class="text-[10px] font-medium bg-white/5 border border-white/10 text-rose-100/80 px-2 py-0.5 rounded-full flex-shrink-0">
-										{track.language}
-									</span>
-								{/if}
-								<span class="text-[10px] font-medium bg-white/5 border border-white/10 text-rose-100/70 px-2 py-0.5 rounded-full flex-shrink-0">
-									{popTxt}
-								</span>
-							</div>
-
-							<div class="flex items-center gap-1.5 flex-shrink-0">
-								<button
-									type="button"
-									onclick={() => handleVerdict(firstArtistId, firstArtistName, true)}
-									class="rounded-full bg-white/5 hover:bg-[#FF1744]/25 border border-white/10 hover:border-[#FF1744] px-3 py-1 transition-all text-xs font-semibold cursor-pointer active:scale-95"
-									title="J'aime {firstArtistName}"
-								>
-									👍
-								</button>
-								<button
-									type="button"
-									onclick={() => handleVerdict(firstArtistId, firstArtistName, false)}
-									class="rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3 py-1 transition-all text-xs font-semibold cursor-pointer active:scale-95"
-									title="Pas pour moi ({firstArtistName})"
-								>
-									👎
-								</button>
-							</div>
-						</div>
-					</div>
-
-					<!-- VERSION DESKTOP (>= md) : EXACTEMENT L'ORIGINALE SANS MODIFICATION -->
-					<div class="hidden md:flex items-center justify-between w-full gap-4">
-						<!-- Gauche : Rang + Pochette arrondie + Infos du titre (cliquable Spotify) -->
-						<div
-							class="flex items-center gap-4 flex-grow min-w-0 cursor-pointer"
-							onclick={() => openInSpotify(track.track_id, track.track_name)}
-							role="button"
-							tabindex="0"
-							onkeydown={(e) => e.key === 'Enter' && openInSpotify(track.track_id, track.track_name)}
-						>
-							<!-- Numéro de rang -->
-							<span class="text-xs font-extrabold text-[#FF4569]/70 w-6 text-center flex-shrink-0">
-								{String(rank).padStart(2, '0')}
-							</span>
-
-							<!-- Pochette de l'album -->
-							{#if track.image && track.image !== 'nan'}
-								<img
-									src={track.image}
-									alt={track.track_name}
-									class="w-14 h-14 rounded-2xl object-cover flex-shrink-0 shadow-lg"
-									loading="lazy"
-								/>
-							{:else}
-								<div
-									class="w-14 h-14 rounded-2xl bg-[#FF1744]/10 border border-[#FF1744]/20 flex items-center justify-center flex-shrink-0"
-								>
-									<span class="material-icons text-[#FF1744] text-[24px]">music_note</span>
-								</div>
-							{/if}
-
-							<!-- Métadonnées du morceau -->
-							<div class="flex flex-col gap-0.5 min-w-0 flex-grow">
-								<div class="flex items-center gap-2">
-									<span class="text-base font-bold text-white truncate hover:text-[#FF4569] transition-colors">
-										{track.track_name}
-									</span>
-									{#if yearTxt}
-										<span class="text-[11px] font-semibold text-rose-200/50 bg-white/5 px-2 py-0.5 rounded-full flex-shrink-0">
-											{yearTxt}
-										</span>
-									{/if}
-								</div>
-								<span class="text-sm font-semibold text-[#FF4569] truncate">
-									{artistsFormatted}
-								</span>
-								{#if track.why || track.track_genre}
-									<span class="text-xs text-rose-100/50 truncate">
-										{track.why || track.track_genre}
-									</span>
-								{/if}
-							</div>
-						</div>
-
-						<!-- Centre : Pilules (Langue, Popularité, Affinité) -->
-						<div class="flex items-center gap-2 flex-shrink-0">
-							{#if track.language}
-								<span class="text-[11px] font-medium bg-white/5 border border-white/10 text-rose-100/80 px-3 py-1 rounded-full">
-									{track.language}
-								</span>
-							{/if}
-							<span class="text-[11px] font-medium bg-white/5 border border-white/10 text-rose-100/80 px-3 py-1 rounded-full">
-								{popTxt}
-							</span>
-							<span
-								class="text-xs font-extrabold bg-[#FF1744]/15 text-[#FF4569] border border-[#FF1744]/35 px-3.5 py-1 rounded-full"
-							>
-								Affinité {scorePct}%
-							</span>
-						</div>
-
-						<!-- Droite : Actions pilules (▶️ / 👍 / 👎) -->
-						<div class="flex items-center gap-2 flex-shrink-0">
-							<button
-								type="button"
-								onclick={() => openInSpotify(track.track_id, track.track_name)}
-								class="w-9 h-9 rounded-full flex items-center justify-center red-glow-btn cursor-pointer"
-								title="Écouter sur Spotify"
-							>
-								<span class="material-icons text-base">play_arrow</span>
-							</button>
-
-							<button
-								type="button"
-								onclick={() => handleVerdict(firstArtistId, firstArtistName, true)}
-								class="rounded-full bg-white/5 hover:bg-[#FF1744]/25 border border-white/10 hover:border-[#FF1744] px-3 py-1.5 transition-all text-xs font-semibold cursor-pointer"
-								title="J'aime {firstArtistName} (ajouter aux graines)"
-							>
-								👍
-							</button>
-
-							<button
-								type="button"
-								onclick={() => handleVerdict(firstArtistId, firstArtistName, false)}
-								class="rounded-full bg-white/5 hover:bg-white/15 border border-white/10 px-3 py-1.5 transition-all text-xs font-semibold cursor-pointer"
-								title="Pas pour moi ({firstArtistName})"
-							>
-								👎
-							</button>
-						</div>
-					</div>
-				</article>
+				{@const targetArtist = pickTargetArtist(rawIds, rawNames, String(track.artists || ''))}
+				<TrackCard
+					{track}
+					rank={index + 1}
+					maxScore={maxHybridScore}
+					isLikedTrack={Boolean(feedbackState.liked_tracks?.[track.track_id])}
+					onOpenSpotify={openInSpotify}
+					onLikeTrack={(t) => handleTrackVerdict(t, true)}
+					onDislikeTrack={(t) => handleTrackVerdict(t, false)}
+					onBoostArtist={() => handleVerdict(targetArtist.id, targetArtist.name, true)}
+					onBanArtist={() => handleVerdict(targetArtist.id, targetArtist.name, false)}
+				/>
 			{/each}
 		{/if}
 	</section>
 </main>
+
+<DiscoveryModal
+	open={discoveryOpen}
+	tracks={finalRecs}
+	onClose={() => (discoveryOpen = false)}
+	onLike={(t) => handleTrackVerdict(t, true)}
+	onDislike={(t) => handleTrackVerdict(t, false)}
+	onOpenSpotify={openInSpotify}
+/>
 
 <!-- =========================================================================
      MODALE DE SYNCHRONISATION HYBRIDE PC / IPHONE PWA
@@ -1515,7 +1522,7 @@
 		>
 			<div class="flex items-center justify-between pb-3 border-b border-white/10 sticky top-0 bg-[#0d070b]/95 backdrop-blur-md z-10 -mx-1 px-1">
 				<div class="flex items-center gap-2">
-					<span class="material-icons text-[#FF1744] text-xl">sync</span>
+					<Icon name="sync" size={20} class="text-[#FF1744]" />
 					<h3 class="text-base sm:text-lg font-bold text-white">Synchronisation</h3>
 				</div>
 				<button
@@ -1525,7 +1532,7 @@
 		}}
 					class="w-8 h-8 rounded-full flex items-center justify-center text-neutral-400 hover:text-white hover:bg-white/10 cursor-pointer"
 				>
-					<span class="material-icons text-base">close</span>
+					<Icon name="close" size={16} />
 				</button>
 			</div>
 
@@ -1552,7 +1559,7 @@
 			<div class="bg-black/40 border border-[#FF1744]/20 rounded-2xl p-4 flex flex-col gap-3 text-xs">
 				<div class="flex items-center justify-between">
 					<div class="flex items-center gap-2">
-						<span class="material-icons text-sm text-[#FF4569]">cloud_sync</span>
+						<Icon name="sync" size={14} class="text-[#FF4569]" />
 						<span class="font-bold text-white">Synchro Cloud (Gist)</span>
 					</div>
 					{#if gistConfig}
@@ -1583,7 +1590,7 @@
 								title="Copier l'ID complet"
 								class="text-[#FF4569] hover:text-rose-300 inline-flex items-center gap-1 font-semibold cursor-pointer ml-1"
 							>
-								<span class="material-icons text-xs">content_copy</span>
+								<Icon name="check" size={12} />
 								<span>Copier</span>
 							</button>
 						</div>
@@ -1601,7 +1608,7 @@
 						onclick={handleManualGistSync}
 						class="w-full px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-white flex items-center justify-center gap-2 transition-all cursor-pointer"
 					>
-						<span class="material-icons text-sm {isGistLoading ? 'animate-spin' : ''}">sync</span>
+						<Icon name="refresh" size={14} class={isGistLoading ? 'animate-spin' : ''} />
 						<span>{isGistLoading ? 'Synchronisation...' : 'Synchroniser maintenant'}</span>
 					</button>
 				{:else}
@@ -1643,7 +1650,7 @@
 							disabled={isGistLoading}
 							class="px-3 py-2.5 rounded-xl red-glow-btn text-xs font-bold text-white flex items-center justify-center gap-2 cursor-pointer mt-1"
 						>
-							<span class="material-icons text-sm {isGistLoading ? 'animate-spin' : ''}">cloud_upload</span>
+							<Icon name="upload" size={14} class={isGistLoading ? 'animate-spin' : ''} />
 							<span>{isGistLoading ? 'Connexion en cours...' : 'Connecter / Créer le Gist'}</span>
 						</button>
 					</form>
@@ -1663,7 +1670,7 @@
 						onclick={() => exportBundle()}
 						class="px-4 py-3 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-white flex items-center justify-center gap-2 transition-all cursor-pointer"
 					>
-						<span class="material-icons text-[#FF4569] text-base">download</span>
+						<Icon name="download" size={16} class="text-[#FF4569]" />
 						<span>Exporter l'archive</span>
 					</button>
 
@@ -1673,7 +1680,7 @@
 						onclick={() => fileInputRef?.click()}
 						class="px-4 py-3 rounded-2xl red-glow-btn text-xs font-bold text-white flex items-center justify-center gap-2 cursor-pointer"
 					>
-						<span class="material-icons text-base">upload_file</span>
+						<Icon name="upload" size={16} />
 						<span>Importer un bundle</span>
 					</button>
 					<input

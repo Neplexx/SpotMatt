@@ -12,9 +12,55 @@ import server
 
 
 @pytest.fixture(autouse=True)
-def isolated_feedback_file(monkeypatch, tmp_path):
+def isolated_env(monkeypatch, tmp_path):
+    """Isole les tests du vrai profil, du vrai dataset et de l'API Spotify."""
     monkeypatch.setattr(server.config, "FEEDBACK_FILE", tmp_path / "feedback.json")
+    monkeypatch.setattr(server.config, "PROFILE_CACHE_FILE", tmp_path / "profile_cache.json")
+    monkeypatch.setattr(server.config, "EDGES_CSV", tmp_path / "edges.csv")
     monkeypatch.setattr(server.feedback, "sync_gist", lambda *a, **kw: server.feedback._load())
+
+    def _forbid_spotify():
+        raise AssertionError("Les tests unitaires ne doivent pas appeler l'API Spotify réelle.")
+
+    monkeypatch.setattr(server, "get_spotify_client", _forbid_spotify)
+
+    fake_df = pd.DataFrame([
+        {
+            "track_id": "t1",
+            "track_name": "Solo One",
+            "artists": "ArtA",
+            "artist_ids": "idA",
+            "popularity": 30.0,
+            "artist_max_popularity": 30.0,
+            "collab_score": 0.9,
+            "content_score": 0.9,
+            "language": "Français 🇫🇷",
+            "release_year": 2024,
+        },
+        {
+            "track_id": "t2",
+            "track_name": "Feat Two",
+            "artists": "ArtB;ArtC",
+            "artist_ids": "idB;idC",
+            "popularity": 40.0,
+            "artist_max_popularity": 40.0,
+            "collab_score": 0.8,
+            "content_score": 0.8,
+            "language": "Français 🇫🇷",
+            "release_year": 2023,
+        },
+    ])
+    fake_state = {
+        "df_custom": fake_df,
+        "me": {"display_name": "Test User"},
+        "user_tracks": [{"track_id": "u1"}],
+        "known_artists": {"KnownArtist"},
+        "loaded": True,
+        "is_crawling": False,
+        "crawl_progress": 0.0,
+        "crawl_status": "Prêt",
+    }
+    monkeypatch.setattr(server, "STATE", fake_state)
 
 
 def test_server_status_endpoint():
@@ -28,7 +74,9 @@ def test_server_status_endpoint():
     assert isinstance(status["available_languages"], list)
 
 
-def test_server_bundle_endpoint():
+def test_server_bundle_endpoint(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret_should_never_leak")
+    monkeypatch.setenv("SPOTMATT_GIST_ID", "abc123gistid")
     bundle = server.get_bundle()
     assert bundle["version"] == 1
     assert "exported_at" in bundle
@@ -41,6 +89,31 @@ def test_server_bundle_endpoint():
     assert "history" in bundle["feedback"]
     assert "updated_at" in bundle["feedback"]
     assert "removed" in bundle["feedback"]
+    assert "gist_config" not in bundle
+
+
+def test_trigger_crawl_prevents_double_start():
+    from fastapi import BackgroundTasks
+
+    bg1 = BackgroundTasks()
+    bg2 = BackgroundTasks()
+    r1 = server.trigger_crawl(server.CrawlRequest(), bg1)
+    r2 = server.trigger_crawl(server.CrawlRequest(), bg2)
+    assert r1["status"] == "started"
+    assert r2["status"] == "already_running"
+    assert len(bg1.tasks) == 1
+    assert len(bg2.tasks) == 0
+
+
+def test_serve_spa_blocks_path_traversal():
+    from fastapi import HTTPException
+
+    route = next((r for r in server.app.routes if getattr(r, "name", "") == "serve_spa"), None)
+    if route is None:
+        pytest.skip("web/build absent")
+    with pytest.raises(HTTPException) as exc:
+        route.endpoint("../../.env")
+    assert exc.value.status_code == 404
 
 
 def test_server_recommendations_endpoint():

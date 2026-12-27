@@ -64,6 +64,26 @@ class LastFm:
         except (TypeError, KeyError):
             return []
 
+    def weighted_top_tags(self, name: str, limit: int = 10) -> dict[str, float]:
+        """Retourne les tags pondérés (0..1) via `artist.gettoptags`, {} si indisponible."""
+        data = self._get("artist.gettoptags", artist=name, autocorrect=1)
+        try:
+            raw_tags = data["toptags"]["tag"][:limit]
+            out: dict[str, float] = {}
+            for t in raw_tags:
+                tname = str(t.get("name", "")).strip().lower()
+                if not tname:
+                    continue
+                count = float(t.get("count", 0) or 0)
+                if count > 0:
+                    out[tname] = count
+            if not out:
+                return {}
+            mx = max(out.values())
+            return {k: round(v / mx, 4) for k, v in out.items()}
+        except (TypeError, KeyError, ValueError):
+            return {}
+
     def artist_tags_from_info(self, name: str, limit: int = 4) -> list[str]:
         """Extrait les tags déjà présents dans la réponse `artist.getinfo` (0 appel API supplémentaire)."""
         data = self._get("artist.getinfo", artist=name, autocorrect=1)

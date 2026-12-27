@@ -7,7 +7,6 @@ Supporte le fonctionnement Hybride :
 """
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 import json
 import os
@@ -43,10 +42,17 @@ from spotmatt.spotify_client import (  # noqa: E402
 
 app = FastAPI(title="SpotMatt Studio API", version="1.0.0")
 
+ALLOWED_ORIGINS = [
+    "https://neplexx.github.io",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://localhost:5173",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -98,7 +104,7 @@ STATE: dict[str, Any] = {
 crawl_lock = threading.Lock()
 
 
-def fetch_spotify_profile(saved_tracks_limit: int = 100) -> tuple[dict, list[dict], set[str]]:
+def fetch_spotify_profile(saved_tracks_limit: int = config.DEFAULT_PROFILE_SAVED_TRACKS_LIMIT) -> tuple[dict, list[dict], set[str]]:
     """Charge le profil Spotify ou le cache local `data/profile_cache.json`."""
     try:
         sp = get_spotify_client()
@@ -128,7 +134,7 @@ def fetch_spotify_profile(saved_tracks_limit: int = 100) -> tuple[dict, list[dic
 
 def _refresh_live_profile_and_gist() -> None:
     try:
-        me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=100)
+        me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=config.DEFAULT_PROFILE_SAVED_TRACKS_LIMIT)
         STATE["me"] = me
         STATE["user_tracks"] = user_tracks
         STATE["known_artists"] = known_artists
@@ -155,7 +161,7 @@ def ensure_initial_data() -> None:
             return
         except Exception:
             pass
-    me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=100)
+    me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=config.DEFAULT_PROFILE_SAVED_TRACKS_LIMIT)
     STATE["me"] = me
     STATE["user_tracks"] = user_tracks
     STATE["known_artists"] = known_artists
@@ -179,9 +185,21 @@ class DeleteVerdictRequest(BaseModel):
     artist_id: str
 
 
+class TrackVerdictRequest(BaseModel):
+    track_id: str
+    liked: bool
+    artist_ids: list[str] = []
+    sources: list[str] = []
+    tags: list[str] = []
+
+
 class MergeFeedbackRequest(BaseModel):
+    version: int = 2
     liked: dict[str, str] = {}
     disliked: dict[str, str] = {}
+    liked_tracks: dict[str, Any] = {}
+    disliked_tracks: dict[str, Any] = {}
+    shown_at: dict[str, int | float] = {}
     history: list[dict[str, Any]] = []
     updated_at: dict[str, int | float] = {}
     removed: dict[str, int | float] = {}
@@ -220,7 +238,6 @@ def get_status() -> dict[str, Any]:
         "profile": STATE["me"],
         "user_tracks_count": len(STATE["user_tracks"]),
         "known_artists_count": len(STATE["known_artists"]),
-        "known_artists": sorted(list(STATE["known_artists"])),
         "dataset_tracks_count": len(df),
         "dataset_artists_count": int(df["artists"].nunique() if not df.empty and "artists" in df.columns else 0),
         "liked_count": len(liked),
@@ -275,22 +292,36 @@ def get_bundle() -> dict[str, Any]:
         "user_tracks": STATE["user_tracks"],
         "known_artists": sorted(list(STATE["known_artists"])),
     }
-    tok = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
-    gid = (os.getenv("SPOTMATT_GIST_ID") or "").strip()
-    if tok and gid:
-        bundle["gist_config"] = {"token": tok, "gist_id": gid}
     return bundle
 
 
 # ---------------------------------------------------------------------------
 # Recommandations
 # ---------------------------------------------------------------------------
+_EDGES_CACHE: dict[str, Any] = {"mtime": -1.0, "df": pd.DataFrame()}
+
+
+def _load_edges_cached() -> pd.DataFrame:
+    if not config.EDGES_CSV.exists():
+        return pd.DataFrame()
+    mtime = config.EDGES_CSV.stat().st_mtime
+    if _EDGES_CACHE["mtime"] != mtime:
+        try:
+            _EDGES_CACHE["df"] = pd.read_csv(config.EDGES_CSV)
+            _EDGES_CACHE["mtime"] = mtime
+        except Exception:
+            return pd.DataFrame()
+    return _EDGES_CACHE["df"]
+
+
 @app.get("/api/recommendations")
 def get_recommendations(
     min_pop: int = 1,
-    max_pop: int = 100,
+    max_pop: int = config.DEFAULT_MAX_POPULARITY,
     max_per_artist: int = 1,
     final_top_n: int = 30,
+    mode: str = "balanced",
+    diversify: bool = False,
     languages: Optional[List[str]] = Query(default=None),
 ) -> dict[str, Any]:
     ensure_initial_data()
@@ -302,7 +333,7 @@ def get_recommendations(
     if languages is not None and isinstance(languages, (list, set, tuple)):
         valid_langs = list(languages)
 
-    custom_clean = feedback.apply_feedback(df)
+    custom_clean = feedback.apply_feedback(df, edges_df=_load_edges_cached())
     final_recs = fuse_and_filter_recommendations(
         df_all=custom_clean,
         known_artists=STATE["known_artists"],
@@ -312,10 +343,24 @@ def get_recommendations(
         allowed_languages=valid_langs,
         max_per_artist=max_per_artist,
         final_top_n=final_top_n,
+        mode=mode,
+        diversify=diversify,
     )
 
     records = [_clean_record(r) for r in final_recs.to_dict(orient="records")] if not final_recs.empty else []
     return {"tracks": records, "count": len(records)}
+
+
+@app.post("/api/feedback/track")
+def post_track_verdict(req: TrackVerdictRequest) -> dict[str, Any]:
+    feedback.record_track_verdict(
+        track_id=req.track_id,
+        liked=req.liked,
+        artist_ids=req.artist_ids,
+        sources=req.sources,
+        tags=req.tags,
+    )
+    return {"status": "ok", "state": feedback._load()}
 
 
 # ---------------------------------------------------------------------------
@@ -400,43 +445,43 @@ def export_playlist(req: PlaylistRequest) -> dict[str, Any]:
 # Crawler Asynchrone
 # ---------------------------------------------------------------------------
 def _crawler_worker(degree2: bool, min_year: int) -> None:
-    with crawl_lock:
-        STATE["is_crawling"] = True
-        STATE["crawl_progress"] = 0.0
-        STATE["crawl_status"] = "Initialisation du crawler Spotify API..."
+    def progress_cb(p: float, msg: str) -> None:
+        STATE["crawl_progress"] = min(1.0, float(p))
+        STATE["crawl_status"] = str(msg)
 
-        def progress_cb(p: float, msg: str) -> None:
-            STATE["crawl_progress"] = min(1.0, float(p))
-            STATE["crawl_status"] = str(msg)
-
-        try:
-            sp_live = get_spotify_client()
-            build_custom_api_dataset(
-                sp=sp_live,
-                user_tracks=STATE["user_tracks"],
-                known_artists=STATE["known_artists"],
-                degree2=degree2,
-                min_year=min_year,
-                extra_seeds=feedback.liked_seeds(),
-                progress_callback=progress_cb,
-            )
-            STATE["df_custom"] = load_custom_api_dataset()
-            STATE["crawl_status"] = f"✨ Dataset mis à jour ({len(STATE['df_custom'])} titres) !"
-            STATE["crawl_progress"] = 1.0
-        except RateLimited as exc:
-            STATE["df_custom"] = load_custom_api_dataset()
-            STATE["crawl_status"] = f"⏳ Limite Spotify atteinte — {len(STATE['df_custom'])} titres en cache."
-        except Exception as exc:
-            STATE["crawl_status"] = f"❌ Erreur crawl : {exc}"
-        finally:
+    try:
+        sp_live = get_spotify_client()
+        build_custom_api_dataset(
+            sp=sp_live,
+            user_tracks=STATE["user_tracks"],
+            known_artists=STATE["known_artists"],
+            degree2=degree2,
+            min_year=min_year,
+            extra_seeds=feedback.liked_seeds(),
+            progress_callback=progress_cb,
+        )
+        STATE["df_custom"] = load_custom_api_dataset()
+        STATE["crawl_status"] = f"✨ Dataset mis à jour ({len(STATE['df_custom'])} titres) !"
+        STATE["crawl_progress"] = 1.0
+    except RateLimited:
+        STATE["df_custom"] = load_custom_api_dataset()
+        STATE["crawl_status"] = f"⏳ Limite Spotify atteinte — {len(STATE['df_custom'])} titres en cache."
+    except Exception as exc:
+        STATE["crawl_status"] = f"❌ Erreur crawl : {exc}"
+    finally:
+        with crawl_lock:
             STATE["is_crawling"] = False
 
 
 @app.post("/api/crawl")
 def trigger_crawl(req: CrawlRequest, bg_tasks: BackgroundTasks) -> dict[str, Any]:
     ensure_initial_data()
-    if STATE["is_crawling"]:
-        return {"status": "already_running", "message": "Crawl déjà en cours d'exécution."}
+    with crawl_lock:
+        if STATE["is_crawling"]:
+            return {"status": "already_running", "message": "Crawl déjà en cours d'exécution."}
+        STATE["is_crawling"] = True
+        STATE["crawl_progress"] = 0.0
+        STATE["crawl_status"] = "Initialisation du crawler Spotify API..."
 
     bg_tasks.add_task(_crawler_worker, degree2=req.degree2, min_year=req.min_year)
     return {"status": "started", "message": "Exploration démarrée en tâche de fond."}
@@ -469,17 +514,20 @@ if WEB_BUILD_DIR.exists() and (WEB_BUILD_DIR / "index.html").exists():
             clean_path = clean_path.removeprefix("SpotMatt/")
         clean_path = clean_path.lstrip("/")
 
-        requested_file = WEB_BUILD_DIR / clean_path
+        base = WEB_BUILD_DIR.resolve()
+        requested_file = (base / clean_path).resolve()
+        if not requested_file.is_relative_to(base):
+            raise HTTPException(status_code=404, detail="Not found")
         if clean_path and requested_file.is_file():
             return FileResponse(requested_file)
         if clean_path.endswith((".js", ".css", ".png", ".webmanifest", ".enc")):
             raise HTTPException(status_code=404, detail="Asset not found")
-        return FileResponse(WEB_BUILD_DIR / "index.html")
+        return FileResponse(base / "index.html")
 
 
 def main() -> None:
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
+    uvicorn.run("server:app", host="127.0.0.1", port=port, reload=False)
 
 
 if __name__ == "__main__":

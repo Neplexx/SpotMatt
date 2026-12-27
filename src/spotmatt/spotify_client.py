@@ -68,10 +68,11 @@ def get_user_top_tracks(
                     "time_ranges": [time_range],
                 }
 
-    # Ajout optionnel des titres likés (Saved Tracks) pour enrichir le croisement
-    if saved_tracks_limit > 0:
-        for offset in range(0, saved_tracks_limit, 50):
-            batch_limit = min(50, saved_tracks_limit - offset)
+    # Ajout des titres likés (Saved Tracks) — saved_tracks_limit <= 0 = pagination complète (max 2000)
+    if saved_tracks_limit >= 0:
+        max_saved = saved_tracks_limit if saved_tracks_limit > 0 else 2000
+        for offset in range(0, max_saved, 50):
+            batch_limit = min(50, max_saved - offset)
             saved_resp = sp.current_user_saved_tracks(limit=batch_limit, offset=offset)
             items = saved_resp.get("items", [])
             if not items:
@@ -97,6 +98,8 @@ def get_user_top_tracks(
                         "popularity": item.get("popularity", 0),
                         "time_ranges": ["saved"],
                     }
+            if len(items) < batch_limit:
+                break
 
     return list(tracks_by_id.values())
 

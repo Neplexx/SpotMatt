@@ -15,6 +15,7 @@ AVAILABLE_LANGUAGES: list[str] = [
     "Russe / Slave 🇷🇺",
     "Indien 🇮🇳",
     "Arabe / Persan 🌍",
+    "Indéterminée",
 ]
 
 _RE_KANA = re.compile(r"[\u3040-\u30ff]")
@@ -44,7 +45,7 @@ def _detect_language(
         return "Indien 🇮🇳"
     if _RE_CJK.search(text):
         return "Chinois 🇨🇳"
-    return "Anglais / International 🇬🇧"
+    return "Indéterminée"
 
 
 def load_custom_api_dataset(csv_path: str | Path = config.CUSTOM_CSV) -> pd.DataFrame:
@@ -57,10 +58,10 @@ def load_custom_api_dataset(csv_path: str | Path = config.CUSTOM_CSV) -> pd.Data
     if df.empty:
         return df
 
-    df["track_name_clean"] = df["track_name"].astype(str).str.strip().str.lower()
+    df["track_name_clean"] = df["track_name"].astype(str).apply(config.norm_name)
     df["artists_clean"] = df["artists"].astype(str).str.strip().str.lower()
-    df["artist_list_clean"] = df["artists_clean"].apply(
-        lambda s: [a.strip() for a in s.split(";") if a.strip()]
+    df["artist_list_clean"] = df["artists"].astype(str).apply(
+        lambda s: [config.norm_name(a) for a in s.split(";") if a.strip()]
     )
     if "artist_max_popularity" not in df.columns:
         df["artist_max_popularity"] = df["popularity"]

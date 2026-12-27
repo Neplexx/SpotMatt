@@ -4,8 +4,8 @@ Idée : un artiste est proche de toi s'il apparaît avec TES artistes (featuring
 et d'autant plus s'il est relié à PLUSIEURS d'entre eux. Aucune donnée audio ni popularité n'est inventée :
 ce que l'API ne fournit pas reste vide (NaN).
 """
+import math
 import re
-import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -44,13 +44,46 @@ _NON_LATIN = {"Japonais 🇯🇵", "Coréen 🇰🇷", "Chinois 🇨🇳", "Russ
 
 
 def _norm_name(name: str) -> str:
-    s = unicodedata.normalize("NFKD", name.strip().lower())
-    return "".join(c for c in s if not unicodedata.combining(c)) or name.strip().lower()
+    return config.norm_name(name) or name.strip().lower()
+
+
+def _pick_image_url(images: list[dict] | None, target_width: int = 300) -> str:
+    """Choisit la pochette la plus proche de ~300px pour limiter le poids réseau sur mobile."""
+    valid = [im for im in (images or []) if isinstance(im, dict) and im.get("url")]
+    if not valid:
+        return ""
+    with_size = [im for im in valid if im.get("width")]
+    if with_size:
+        best = min(with_size, key=lambda im: abs(int(im["width"]) - target_width))
+        return str(best["url"])
+    return str(valid[min(1, len(valid) - 1)]["url"])
+
+
+def _compute_tag_similarity(
+    seed_tag_vecs: list[dict[str, float]],
+    candidate_tags: dict[str, float],
+    idf: dict[str, float],
+) -> float | None:
+    """Similarité cosinus pondérée IDF entre un candidat et le profil de tags.
+    Retourne None si le candidat n'a pas de tags (évite de pénaliser les pépites rares)."""
+    if not candidate_tags or not seed_tag_vecs:
+        return None
+    profile: dict[str, float] = defaultdict(float)
+    for vec in seed_tag_vecs:
+        for t, w in vec.items():
+            profile[t] += w * idf.get(t, 1.0)
+    cand = {t: w * idf.get(t, 1.0) for t, w in candidate_tags.items()}
+    dot = sum(cand[t] * profile.get(t, 0.0) for t in cand)
+    if dot <= 0:
+        return 0.0
+    n_c = math.sqrt(sum(v * v for v in cand.values()))
+    n_p = math.sqrt(sum(v * v for v in profile.values()))
+    return round(dot / (n_c * n_p), 4) if n_c > 0 and n_p > 0 else None
 
 
 def _infer_scene_language(track_name: str, album_name: str, tags: list[str] | None = None) -> str:
-    """Artistes issus d'un graphe francophone : français par défaut. Seuls les alphabets non latins sont
-    fiables sur un titre court ; les regex latines (« die », « el »...) donnent trop de faux positifs."""
+    """Détecte la langue par alphabets non-latins, tags Last.fm puis indices lexicaux.
+    Retourne « Indéterminée » si aucun indice fiable n'est présent."""
     combined = f"{track_name} {album_name}"
     detected = _detect_language(combined, genre="", lang_genre_override=None, instrumentalness=0.0)
     if detected in _NON_LATIN:
@@ -78,7 +111,7 @@ def _infer_scene_language(track_name: str, album_name: str, tags: list[str] | No
             return "Anglais / International 🇬🇧"
     if re.search(r"[éèêëàâùûîïôœæçÉÈÊËÀÂÙÛÎÏÔŒÆÇ]", combined) or _RE_FRENCH_TITLE.search(combined):
         return "Français 🇫🇷"
-    return "Anglais / International 🇬🇧" if _RE_ENGLISH_TITLE.search(combined) else "Français 🇫🇷"
+    return "Anglais / International 🇬🇧" if _RE_ENGLISH_TITLE.search(combined) else "Indéterminée"
 
 
 def _seed_artists(user_tracks: list[dict], limit: int) -> list[tuple[str, str, float]]:
@@ -234,15 +267,17 @@ def _crawl_artist(
 
 
 def _fetch_artist_tracks(sp, cache, d_id: str, d_name: str, cache_only: bool = False) -> list[dict]:
-    """Récupère les titres d'un artiste en privilégiant d'abord le cache existant (0 appel), puis 1 seul appel `sp.search`."""
-    collected: list[dict] = []
+    """Récupère les titres d'un artiste en privilégiant ses titres solo et l'ordre de popularité Spotify (`sp.search`)."""
+    solo: list[dict] = []
+    feats: list[dict] = []
     seen_ids: set[str] = set()
 
     def _add_track(tr: dict, fallback_alb: dict | None = None) -> None:
         tid = (tr or {}).get("id")
         if not tid or tid in seen_ids:
             return
-        if not any(a.get("id") == d_id for a in tr.get("artists", [])):
+        artists = tr.get("artists", [])
+        if not any(a.get("id") == d_id for a in artists):
             return
         seen_ids.add(tid)
         tr_copy = dict(tr)
@@ -252,9 +287,18 @@ def _fetch_artist_tracks(sp, cache, d_id: str, d_name: str, cache_only: bool = F
                 "release_date": fallback_alb.get("release_date", ""),
                 "images": fallback_alb.get("images", []),
             })
-        collected.append(tr_copy)
+        if len(artists) == 1:
+            solo.append(tr_copy)
+        else:
+            feats.append(tr_copy)
 
-    # 1. Zéro appel réseau : récolter tout ce qui est déjà présent dans le cache disque (own_albums / albums / tracks)
+    # 1. Zéro appel réseau : `tracks:{d_id}` (ordre de pertinence/popularité Spotify) d'abord, puis cache d'albums
+    if f"tracks:{d_id}" in cache.data:
+        for tr in cache.data.get(f"tracks:{d_id}") or []:
+            _add_track(tr)
+            if len(solo) >= config.TRACKS_PER_ARTIST:
+                return solo[:config.TRACKS_PER_ARTIST]
+
     for alb_list_key in (f"own_albums:{d_id}", f"albums:{d_id}"):
         for alb in cache.data.get(alb_list_key) or []:
             alb_id = (alb or {}).get("id")
@@ -262,29 +306,22 @@ def _fetch_artist_tracks(sp, cache, d_id: str, d_name: str, cache_only: bool = F
                 continue
             for tr in cache.data.get(f"album_tracks:{alb_id}") or []:
                 _add_track(tr, alb)
-                if len(collected) >= config.TRACKS_PER_ARTIST:
-                    return collected
+                if len(solo) >= config.TRACKS_PER_ARTIST:
+                    return solo[:config.TRACKS_PER_ARTIST]
 
-    if f"tracks:{d_id}" in cache.data:
-        for tr in cache.data.get(f"tracks:{d_id}") or []:
-            _add_track(tr)
-            if len(collected) >= config.TRACKS_PER_ARTIST:
-                return collected
+    combined = solo + feats
+    if cache_only or f"tracks:{d_id}" in cache.data or len(solo) >= config.TRACKS_PER_ARTIST:
+        return combined[:config.TRACKS_PER_ARTIST]
 
-    if cache_only or len(collected) >= config.TRACKS_PER_ARTIST:
-        return collected
-
-    # 2. Un seul appel API (`sp.search`) suffit à récupérer jusqu'à 10 titres complets (avec pochette et date)
+    # 2. Un seul appel API (`sp.search`) suffit à récupérer jusqu'à 10 titres populaires (avec pochette et date)
     search_items = cache.call(
         f"tracks:{d_id}",
         lambda: sp.search(q=f'artist:"{d_name}"', type="track", limit=min(10, config.TRACKS_PER_ARTIST), market="FR")["tracks"]["items"],
     ) or []
     for tr in search_items:
         _add_track(tr)
-        if len(collected) >= config.TRACKS_PER_ARTIST:
-            return collected
 
-    return collected
+    return (solo + feats)[:config.TRACKS_PER_ARTIST]
 
 
 def _spotify_id_for_name(sp, cache, name: str) -> str | None:
@@ -317,7 +354,7 @@ def build_custom_api_dataset(
     lastfm = LastFm(cache)
     disliked = feedback.disliked_artists()
     disliked_ids = {a_id for a_id, _ in disliked}
-    known_lower = {a.strip().lower() for a in known_artists} | {a_name.strip().lower() for _, a_name in disliked}
+    known_lower = {_norm_name(a) for a in known_artists} | {_norm_name(a_name) for _, a_name in disliked}
     user_track_ids = {t["track_id"] for t in user_tracks if t.get("track_id")}
     seeds = _seed_artists(user_tracks, max_seed_artists)
     # Artistes 👍 : graines supplémentaires de poids maximal
@@ -376,12 +413,46 @@ def build_custom_api_dataset(
                     graph.add(f"lfm:{sim_lower}", sim_name, src_label, config.LINK_WEIGHT_SAME_RELEASE * match * factor, "lastfm")
             cache.save()
 
+    # Collecte pondérée des tags Last.fm des graines (pour similarité cosinus IDF)
+    seed_tag_vecs: list[dict[str, float]] = []
+    if lastfm.enabled:
+        for _, s_name, _ in seeds[:15]:
+            tv = lastfm.weighted_top_tags(s_name, limit=10)
+            if tv:
+                seed_tag_vecs.append(tv)
+
     # --- Extraction des titres des artistes les mieux connectés (bascule en cache_only si 429 survient) ---
     try:
         top = graph.resolve_top(max_discovered_artists, sp, cache, seed_ids, cache_only=rate_limited_exc is not None)
     except RateLimited as exc:
         rate_limited_exc = exc
         top = graph.resolve_top(max_discovered_artists, sp, cache, seed_ids, cache_only=True)
+
+    # Pré-chargement parallèle (3 threads) des métadonnées Last.fm pour accélérer le crawl
+    lfm_meta: dict[str, tuple[int | None, list[str], dict[str, float]]] = {}
+    if lastfm.enabled and top:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_lfm(aid: str) -> tuple[str, int | None, list[str], dict[str, float]]:
+            dn = graph.name[aid]
+            pop = popularity_from_listeners(lastfm.artist_listeners(dn))
+            t_info = lastfm.artist_tags_from_info(dn)
+            t_top = lastfm.weighted_top_tags(dn, limit=10)
+            return aid, pop, t_info, t_top
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for aid, pop, t_info, t_top in pool.map(_fetch_lfm, top):
+                lfm_meta[aid] = (pop, t_info, t_top)
+
+    # Calcul IDF sur l'ensemble des tags observés
+    all_vecs = seed_tag_vecs + [m[2] for m in lfm_meta.values() if m[2]]
+    tag_df: dict[str, int] = defaultdict(int)
+    for vec in all_vecs:
+        for t in vec:
+            tag_df[t] += 1
+    n_docs = max(1, len(all_vecs))
+    idf = {t: math.log((n_docs + 1) / (df_t + 1)) + 1.0 for t, df_t in tag_df.items()}
+
     catalog: dict[str, dict] = {}
     for i, d_id in enumerate(top, 1):
         d_name = graph.name[d_id]
@@ -393,17 +464,21 @@ def build_custom_api_dataset(
             rate_limited_exc = exc
             log.warning("RateLimit atteint à l'extraction (%d/%d) : fin d'assemblage sur le cache.", i, len(top))
             items = _fetch_artist_tracks(sp, cache, d_id, d_name, cache_only=True)
-        popularity = popularity_from_listeners(lastfm.artist_listeners(d_name))
-        tags = lastfm.artist_tags_from_info(d_name)
+        popularity, tags, w_tags = lfm_meta.get(d_id, (None, [], {}))
+        if not tags and not w_tags and lastfm.enabled:
+            popularity = popularity_from_listeners(lastfm.artist_listeners(d_name))
+            tags = lastfm.artist_tags_from_info(d_name)
+        tag_sim = _compute_tag_similarity(seed_tag_vecs, w_tags, idf)
         sources = sorted(graph.edges[d_id], key=graph.edges[d_id].get, reverse=True)
-        tag_prefix = f"[{' / '.join(tags[:2])}] " if tags else ""
+        tag_names = list(w_tags.keys())[:4] if w_tags else tags
+        tag_prefix = f"[{' / '.join(tag_names[:2])}] " if tag_names else ""
         for tr in items:
             if not tr or not tr.get("id") or tr["id"] in user_track_ids or tr["id"] in catalog:
                 continue
             artists = tr.get("artists", [])
             if not any(a.get("id") == d_id for a in artists):
                 continue
-            if any(a.get("id") in disliked_ids or a.get("name", "").strip().lower() in known_lower for a in artists):
+            if any(a.get("id") in disliked_ids or _norm_name(a.get("name", "")) in known_lower for a in artists):
                 continue
             if _RE_VERSION.search(tr.get("name", "")):
                 continue
@@ -418,13 +493,16 @@ def build_custom_api_dataset(
                 "artists": ";".join(a["name"] for a in artists if a.get("name")),
                 "artist_ids": ";".join(a["id"] for a in artists if a.get("id")),
                 "album_name": album.get("name", ""),
-                "image": (album.get("images") or [{}])[0].get("url", ""),
+                "image": _pick_image_url(album.get("images")),
                 "release_year": year,
                 "explicit": bool(tr.get("explicit", False)),
-                "language": _infer_scene_language(tr["name"], album.get("name", ""), tags=tags),
+                "language": _infer_scene_language(tr["name"], album.get("name", ""), tags=tag_names),
                 "popularity": popularity if popularity is not None else np.nan,
                 "connections": graph.connections(d_id),
                 "link_score": graph.score(d_id),
+                "sources": ";".join(sources),
+                "tags": ";".join(tag_names),
+                "tag_similarity": tag_sim if tag_sim is not None else np.nan,
                 "track_genre": f"{tag_prefix}Via: " + ", ".join(sources[:3]),
                 "why": f"{graph.connections(d_id)} connexion(s) : " + ", ".join(
                     f"{s} ({'/'.join(sorted(graph.kinds[d_id][s]))})" for s in sources[:4]),
@@ -437,21 +515,21 @@ def build_custom_api_dataset(
 
     df = pd.DataFrame(catalog.values())
     # Score collaboratif 0..1 sans saturation au plafond :
-    # combine force du graphe * (1 + bonus fraîcheur progressif + bonus featuring) puis normalise sur le max.
+    # combine force du graphe * (1 + bonus fraîcheur progressif) puis normalise sur le max.
+    # Aucun bonus feat afin de ne pas écarter les titres solo lors de l'évaluation d'un artiste.
     raw_collab = np.log1p(df["link_score"] * df["connections"])
     years = pd.to_numeric(df["release_year"], errors="coerce").fillna(0)
     recency_boost = (
         np.where(years >= 2023, config.RECENCY_BOOST_RECENT, np.where(years >= 2020, config.RECENCY_BOOST_MID, 0.0))
         + np.clip((years - 2020) * 0.005, 0.0, 0.03)
     )
-    feat_boost = df["artist_ids"].astype(str).str.contains(";").astype(float) * 0.03
-    total_raw = raw_collab * (1.0 + recency_boost + feat_boost)
+    total_raw = raw_collab * (1.0 + recency_boost)
     df["collab_score"] = (total_raw / total_raw.max()).round(4) if total_raw.max() > 0 else total_raw
     df["content_score"] = df["collab_score"]
     df["track_name_clean"] = df["track_name"].str.strip().str.lower()
     df["artists_clean"] = df["artists"].str.strip().str.lower()
     df["artist_max_popularity"] = df["popularity"]
-    df = (df.sort_values("collab_score", ascending=False)
+    df = (df.sort_values("collab_score", ascending=False, kind="mergesort")
             .drop_duplicates(["track_name_clean", "artists_clean"]).reset_index(drop=True))
     Path(output_csv).parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_csv, index=False, encoding="utf-8")

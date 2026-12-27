@@ -323,15 +323,11 @@ export async function syncGist(
 }
 
 // Débounceur pour ne pas spammer l'API GitHub quand l'utilisateur clique vite
+// Lit et fusionne l'état distant avant d'envoyer pour éviter d'écraser les avis d'un autre appareil.
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
 export function debouncedPushToGist(state: FeedbackState, delay = 1200): void {
 	if (pushTimer) clearTimeout(pushTimer);
 	pushTimer = setTimeout(() => {
-		const sync = async () => {
-			const cfg = getGistConfig() || (await loadGistConfig());
-			if (!cfg) return;
-			await pushFeedbackToGist(state, cfg);
-		};
-		sync().catch((e) => console.warn('Debounced Gist push failed:', e));
+		syncGist(state).catch((e) => console.warn('Debounced Gist sync failed:', e));
 	}, delay);
 }

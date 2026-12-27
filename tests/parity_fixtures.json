@@ -1,0 +1,136 @@
+{
+  "known_artists": ["Élodie Known"],
+  "user_tracks": [{"track_id": "u_seen"}],
+  "edges": [
+    {"source": "SeedA", "artist": "Art1", "weight": 3.0},
+    {"source": "SeedB", "artist": "Art2", "weight": 2.0}
+  ],
+  "tracks": [
+    {
+      "track_id": "t_feat_a",
+      "track_name": "Feat A",
+      "artists": "Art1;Guest",
+      "artist_ids": "a1;g1",
+      "popularity": 40,
+      "artist_max_popularity": 40,
+      "language": "Français 🇫🇷",
+      "release_year": 2025,
+      "collab_score": 0.95,
+      "sources": "SeedA",
+      "tag_similarity": 0.8
+    },
+    {
+      "track_id": "t_solo_a",
+      "track_name": "Solo A",
+      "artists": "Art1",
+      "artist_ids": "a1",
+      "popularity": 35,
+      "artist_max_popularity": 35,
+      "language": "Français 🇫🇷",
+      "release_year": 2024,
+      "collab_score": 0.90,
+      "sources": "SeedA",
+      "tag_similarity": 0.75
+    },
+    {
+      "track_id": "t_no_lang",
+      "track_name": "Mystery",
+      "artists": "Art2",
+      "artist_ids": "a2",
+      "popularity": 25,
+      "artist_max_popularity": 25,
+      "language": null,
+      "release_year": 2025,
+      "collab_score": 0.82,
+      "sources": "SeedB",
+      "tag_similarity": null
+    },
+    {
+      "track_id": "t_indet",
+      "track_name": "Undecided",
+      "artists": "Art3",
+      "artist_ids": "a3",
+      "popularity": 20,
+      "artist_max_popularity": 20,
+      "language": "Indéterminée",
+      "release_year": 2024,
+      "collab_score": 0.78,
+      "sources": "SeedA",
+      "tag_similarity": 0.6
+    },
+    {
+      "track_id": "t_known_accent",
+      "track_name": "Known",
+      "artists": "Elodie Known",
+      "artist_ids": "ak",
+      "popularity": 30,
+      "artist_max_popularity": 30,
+      "language": "Français 🇫🇷",
+      "release_year": 2025,
+      "collab_score": 0.99,
+      "sources": "SeedA",
+      "tag_similarity": 0.9
+    },
+    {
+      "track_id": "t_feat_only_b",
+      "track_name": "Only Feat B",
+      "artists": "Art4;Other",
+      "artist_ids": "a4;o1",
+      "popularity": 15,
+      "artist_max_popularity": 15,
+      "language": "Français 🇫🇷",
+      "release_year": 2023,
+      "collab_score": 0.70,
+      "sources": "SeedC",
+      "tag_similarity": 0.5
+    },
+    {
+      "track_id": "t_wrong_lang",
+      "track_name": "Japanese",
+      "artists": "Art5",
+      "artist_ids": "a5",
+      "popularity": 30,
+      "artist_max_popularity": 30,
+      "language": "Japonais 🇯🇵",
+      "release_year": 2025,
+      "collab_score": 0.99,
+      "sources": "SeedA",
+      "tag_similarity": 0.9
+    },
+    {
+      "track_id": "t_seen",
+      "track_name": "Seen",
+      "artists": "Art6",
+      "artist_ids": "a6",
+      "popularity": 30,
+      "artist_max_popularity": 30,
+      "language": "Français 🇫🇷",
+      "release_year": 2025,
+      "collab_score": 0.99,
+      "sources": "SeedA",
+      "tag_similarity": 0.9
+    }
+  ],
+  "feedback": {
+    "version": 2,
+    "liked": {},
+    "disliked": {},
+    "liked_tracks": {},
+    "disliked_tracks": {
+      "t_seen": {"artist_ids": ["a6"], "sources": ["SeedA"], "tags": [], "ts": 1000}
+    },
+    "shown_at": {},
+    "history": [],
+    "updated_at": {},
+    "removed": {}
+  },
+  "options": {
+    "min_popularity": 1,
+    "max_popularity": 80,
+    "allowed_languages": ["Français 🇫🇷"],
+    "max_per_artist": 1,
+    "final_top_n": 10,
+    "mode": "balanced",
+    "diversify": true
+  }
+}

@@ -7,7 +7,7 @@ L'application existe sous deux formes qui partagent la même logique :
 
 | Mode | Techno | Usage |
 |------|--------|-------|
-| 🖥️ **PC** | Python (FastAPI + NiceGUI) | Crawler Spotify/Last.fm, construction du dataset, export de playlist |
+| 🖥️ **PC** | Python (FastAPI) | Crawler Spotify/Last.fm, construction du dataset, export de playlist |
 | 📱 **PWA** | SvelteKit 5 + Tailwind (GitHub Pages) | Consulter les recommandations et noter les titres, **100 % hors-ligne** sur téléphone |
 
 > Pourquoi deux modes ? L'API Spotify (OAuth, crawl) ne peut tourner que côté PC. Le téléphone, lui, reçoit un **bundle JSON** (dataset + avis) et fonctionne ensuite sans serveur.
@@ -106,11 +106,9 @@ Ouvre ensuite <http://127.0.0.1:8000>. Depuis l'interface :
 2. Parcours les recommandations, note-les avec 👍 / 👎.
 3. **📲 Sync / JSON** : exporte le bundle pour le téléphone.
 
-### Interface NiceGUI historique
+### Interface unique : PWA SvelteKit
 
-```bash
-uv run python app.py
-```
+L'interface historique NiceGUI (`app.py`) a été retirée : seule la PWA (`web/`) est maintenue.
 
 ### Mode développement frontend
 
@@ -203,7 +201,7 @@ cd web && npm run check         # svelte-check / TypeScript
 
 ```
 SpotMatt/
-├── app.py                 # Interface NiceGUI (design « Crimson Pulse »)
+├── server.py              # API FastAPI & distribution PWA
 ├── server.py              # API FastAPI + service de web/build
 ├── src/spotmatt/          # Logique métier (Spotify, Last.fm, mixer, feedback…)
 ├── tests/                 # Tests pytest

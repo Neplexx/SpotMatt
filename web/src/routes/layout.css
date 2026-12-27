@@ -1,7 +1,7 @@
 @import 'tailwindcss';
 
 /* =========================================================================
-   STYLE GLOBAL SPOTMATT — CLONE EXACT 1:1 DE app.py
+   STYLE GLOBAL SPOTMATT — PWA UNIQUE (Desktop & Mobile)
    ========================================================================= */
 
 :root {
@@ -24,7 +24,25 @@ body {
 	margin: 0;
 	padding: 0;
 	-webkit-tap-highlight-color: transparent;
-	user-select: none;
+}
+
+@media (max-width: 768px) {
+	body {
+		background-attachment: scroll;
+	}
+	.glass-panel {
+		backdrop-filter: blur(10px);
+		-webkit-backdrop-filter: blur(10px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*, *::before, *::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
 }
 
 input, textarea {

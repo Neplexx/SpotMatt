@@ -81,7 +81,7 @@ def test_link_weight_is_capped_per_source():
 
 # ---------- Langue ----------
 @pytest.mark.parametrize("title,expected", [
-    ("DIE HARD", "Français 🇫🇷"),        # « die » n'est pas de l'allemand ici
+    ("DIE HARD", "Indéterminée"),         # aucun marqueur fiable -> pas classé français par défaut
     ("Je vous déteste tous", "Français 🇫🇷"),
     ("Max de time", "Français 🇫🇷"),     # « de » français prioritaire sur « time »
     ("Stay Alive", "Anglais / International 🇬🇧"),
@@ -150,7 +150,7 @@ def test_hybrid_filters():
     df = _df()
     out = fuse_and_filter_recommendations(
         df, df[["track_id", "content_score"]], df[["track_id", "collab_score"]], known_artists={"known"},
-        content_weight=0.0, collab_weight=1.0, max_popularity=25, max_per_artist=1, final_top_n=10,
+        max_popularity=25, max_per_artist=1, final_top_n=10,
     )
     assert list(out["track_id"]) == ["t1", "t5"]
 
@@ -227,3 +227,154 @@ def test_feedback_timestamp_merge_and_tombstone(tmp_path, monkeypatch):
     assert "a1" not in merged_after_rm["liked"]
     assert "a1" not in merged_after_rm["disliked"]
     assert "a1" in merged_after_rm["removed"]
+
+
+def test_hybrid_prefers_solo_over_feat_with_fallback():
+    df = pd.DataFrame([
+        {
+            "track_id": "feat_a",
+            "track_name": "Feat A",
+            "artists": "ArtA;Guest",
+            "popularity": 40,
+            "collab_score": 0.95,
+            "release_year": 2025,
+            "language": "Français 🇫🇷",
+        },
+        {
+            "track_id": "solo_a_old",
+            "track_name": "Solo A Old",
+            "artists": "ArtA",
+            "popularity": 20,
+            "collab_score": 0.90,
+            "release_year": 2021,
+            "language": "Français 🇫🇷",
+        },
+        {
+            "track_id": "solo_a_pop",
+            "track_name": "Solo A Pop",
+            "artists": "ArtA",
+            "popularity": 50,
+            "collab_score": 0.90,
+            "release_year": 2024,
+            "language": "Français 🇫🇷",
+        },
+        {
+            "track_id": "feat_only_b",
+            "track_name": "Feat Only B",
+            "artists": "ArtB;Other",
+            "popularity": 35,
+            "collab_score": 0.85,
+            "release_year": 2024,
+            "language": "Français 🇫🇷",
+        },
+    ])
+    out = fuse_and_filter_recommendations(df, max_popularity=60, max_per_artist=1, final_top_n=10)
+    assert list(out["track_id"]) == ["solo_a_pop", "feat_only_b"]
+
+
+def test_sync_gist_uses_content_hash_not_length(tmp_path, monkeypatch):
+    import io
+    import json
+
+    monkeypatch.setattr(config, "FEEDBACK_FILE", tmp_path / "fb.json")
+    captured = []
+
+    remote_gist = {
+        "files": {
+            "spotmatt_feedback.json": {"content": json.dumps({"liked": {}, "disliked": {}, "history": [], "updated_at": {}, "removed": {}})},
+            "spotmatt_bundle.json": {"content": json.dumps({"dataset": [{"track_id": "old"}]}), "truncated": False},
+            "spotmatt_bundle.sha256": {"content": "old_hash"},
+        }
+    }
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def fake_urlopen(req, timeout=10):
+        if req.get_method() == "GET":
+            return FakeResp(json.dumps(remote_gist).encode("utf-8"))
+        captured.append(json.loads(req.data.decode("utf-8")))
+        return FakeResp(b"{}")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    bundle = {
+        "version": 1,
+        "exported_at": "2026-12-27T00:00:00",
+        "dataset": [{"track_id": "new_same_len"}],
+        "edges": [],
+        "profile": {},
+        "user_tracks": [],
+        "known_artists": [],
+    }
+    feedback.sync_gist(token="tok", gist_id="gid", bundle=bundle)
+    assert len(captured) == 1
+    assert "spotmatt_bundle.json" in captured[0]["files"]
+    assert "spotmatt_bundle.sha256" in captured[0]["files"]
+
+    # Second call with identical content (different exported_at) should NOT re-push
+    remote_gist["files"]["spotmatt_bundle.sha256"]["content"] = captured[0]["files"]["spotmatt_bundle.sha256"]["content"]
+    captured.clear()
+    bundle["exported_at"] = "2026-12-28T00:00:00"
+    feedback.sync_gist(token="tok", gist_id="gid", bundle=bundle)
+    assert len(captured) == 0
+
+
+def test_fetch_artist_tracks_prioritizes_search_and_solo(tmp_path):
+    from spotmatt.dataset_builder import _fetch_artist_tracks
+
+    cache = ApiCache(tmp_path / "c.json")
+    cache.data["own_albums:d1"] = [{"id": "alb1", "name": "A", "release_date": "2024", "images": []}]
+    cache.data["album_tracks:alb1"] = [
+        {"id": f"f{i}", "name": f"Feat {i}", "artists": [{"id": "d1", "name": "D"}, {"id": f"g{i}", "name": "G"}]}
+        for i in range(10)
+    ]
+    cache.data["tracks:d1"] = [
+        {"id": "s1", "name": "Solo Hit", "artists": [{"id": "d1", "name": "D"}]},
+        {"id": "s2", "name": "Solo 2", "artists": [{"id": "d1", "name": "D"}]},
+    ]
+    out = _fetch_artist_tracks(None, cache, "d1", "D", cache_only=True)
+    ids = [t["id"] for t in out]
+    assert ids[:2] == ["s1", "s2"]
+    assert len(ids) == config.TRACKS_PER_ARTIST
+
+
+def test_sqlite_cache_ttl_and_stale_fallback_on_429(tmp_path):
+    import time
+
+    cache = ApiCache(tmp_path / "cache.sqlite")
+    # Entrée expirée (fetched_at très ancien)
+    cache.set("albums:old_art", [{"id": "stale_alb"}], fetched_at=time.time() - 30 * 86400)
+
+    def raise_429():
+        err = RuntimeError("too many 429 error responses")
+        err.http_status = 429
+        raise err
+
+    # Sur 429, doit retourner l'ancienne valeur plutôt que lever RateLimited
+    assert cache.call("albums:old_art", raise_429) == [{"id": "stale_alb"}]
+
+    # Si l'appel réussit, l'entrée est rafraîchie
+    assert cache.call("albums:old_art", lambda: [{"id": "fresh_alb"}]) == [{"id": "fresh_alb"}]
+    cache.close()
+
+
+def test_v2_track_feedback_keeps_artist_available(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "FEEDBACK_FILE", tmp_path / "fb_v2.json")
+    feedback.record_track_verdict("t_bad", liked=False, artist_ids=["a1"], sources=["SeedX"], tags=["rap"])
+    feedback.record_track_verdict("t_good", liked=True, artist_ids=["a2"], sources=["SeedY"], tags=["electro"])
+    df = pd.DataFrame([
+        {"track_id": "t_bad", "artist_ids": "a1", "artists": "Art1", "collab_score": 0.9, "sources": "SeedX"},
+        {"track_id": "t_other_a1", "artist_ids": "a1", "artists": "Art1", "collab_score": 0.8, "sources": "SeedX"},
+        {"track_id": "t_other_a2", "artist_ids": "a2", "artists": "Art2", "collab_score": 0.8, "sources": "SeedY"},
+    ])
+    res = feedback.apply_feedback(df).set_index("track_id")
+    # Le titre 👎 est masqué, mais l'autre titre du même artiste reste disponible
+    assert "t_bad" not in res.index
+    assert "t_other_a1" in res.index
+    assert "t_other_a2" in res.index
+    # Affinité Laplace : SeedY a 1 like (2/3=0.6667) > SeedX qui a 1 dislike (1/3=0.3333)
+    assert res.loc["t_other_a2", "affinity_score"] > res.loc["t_other_a1", "affinity_score"]
