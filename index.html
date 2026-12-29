@@ -2,10 +2,10 @@
 <html lang="fr">
 	<head>
 		<meta charset="utf-8" />
-		<title>SpotMatt Studio — Explorateur Musical</title>
+		<title>SpotMatt</title>
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="description" content="Explorateur de graphe collaboratif musical au 1er & 2e degré" />
-		<meta name="theme-color" content="#080507" />
+		<meta name="theme-color" content="#0f0d0f" />
 
 		<!-- PWA & iOS Safari meta tags -->
 		<link rel="manifest" href="/SpotMatt/manifest.webmanifest" />
@@ -24,7 +24,10 @@
 		/>
 
 		<script>
-			if ('serviceWorker' in navigator) {
+			if ('serviceWorker' in navigator && location.port === '5173') {
+				// Développement : le cache hors-ligne servirait d'anciens fichiers
+				navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister()));
+			} else if ('serviceWorker' in navigator) {
 				window.addEventListener('load', () => {
 					navigator.serviceWorker.register('/SpotMatt/sw.js').catch((err) => {
 						console.log('SW registration error:', err);
@@ -33,33 +36,33 @@
 			}
 		</script>
 
-		<link href="/SpotMatt/_app/immutable/entry/start.vk5VRIJ1.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/entry/start.CJWSLqLp.js" rel="modulepreload">
 		<link href="/SpotMatt/_app/immutable/entry/payload.DSmR2FwN.js" rel="modulepreload">
 		<link href="/SpotMatt/_app/immutable/chunks/DclECHGd.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/chunks/BI_60B_F.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/chunks/CcMR_cWu.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/chunks/DQ2JQu3O.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/entry/app.CCM7f46y.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/nodes/0.DgN5YxuJ.js" rel="modulepreload">
-		<link href="/SpotMatt/_app/immutable/chunks/DMpAblX0.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/DKGdY6Hd.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/Czvgq2o8.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/DCewIRuP.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/entry/app.CCmcjgR8.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/nodes/0.BzY7mXA4.js" rel="modulepreload">
+		<link href="/SpotMatt/_app/immutable/chunks/B53Ln9Zi.js" rel="modulepreload">
 		
-		<link href="/SpotMatt/_app/immutable/assets/0.Br6Sjkil.css" rel="stylesheet">
+		<link href="/SpotMatt/_app/immutable/assets/0.HXQk5RiZ.css" rel="stylesheet">
 	</head>
 	<body data-sveltekit-preload-data="hover">
 		<div style="display: contents">
 			<script>
 				{
-					__sveltekit_12b0dr3 = {
+					__sveltekit_17u3qyi = {
 						base: "/SpotMatt",
-						version: "1798401705497",
+						version: "1798543698827",
 						assets: "/SpotMatt"
 					};
 
 					const element = document.currentScript.parentElement;
 
-					import("/SpotMatt/_app/immutable/entry/start.vk5VRIJ1.js").then(async (kit) => {
-						kit.init(__sveltekit_12b0dr3);
-						const app = await import("/SpotMatt/_app/immutable/entry/app.CCM7f46y.js");
+					import("/SpotMatt/_app/immutable/entry/start.CJWSLqLp.js").then(async (kit) => {
+						kit.init(__sveltekit_17u3qyi);
+						const app = await import("/SpotMatt/_app/immutable/entry/app.CCmcjgR8.js");
 						kit.start(app, element);
 					});
 				}
