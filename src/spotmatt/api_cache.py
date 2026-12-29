@@ -1,21 +1,26 @@
 """Appels API robustes : cache disque SQLite avec TTL, repli stale sur 429, retry avec backoff, logs."""
 import json
 import logging
-from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from spotmatt import config
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    handlers=[logging.FileHandler(config.LOG_FILE, encoding="utf-8")],
-)
 log = logging.getLogger("spotmatt")
+if not log.handlers:
+    try:
+        config.LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _handler: logging.Handler = logging.FileHandler(config.LOG_FILE, encoding="utf-8", delay=True)
+        _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(_handler)
+    except OSError:
+        log.addHandler(logging.NullHandler())
+    log.setLevel(logging.INFO)
 
 
 class RateLimited(Exception):
@@ -24,6 +29,17 @@ class RateLimited(Exception):
     def __init__(self, retry_after: int | None):
         self.retry_after = retry_after
         super().__init__(f"Limite de requêtes Spotify atteinte, réessaie dans {_human(retry_after)}.")
+
+
+def _mask_secrets(exc: BaseException) -> str:
+    """Masque toute clé API présente dans une URL d'erreur réseau avant écriture dans les logs."""
+    return re.sub(r"api_key=[^&\s'\"]+", "api_key=***", str(exc))
+
+
+def _log_retry(key: str, attempt: int, retries: int, exc: Exception) -> int:
+    """Journalise un échec et retourne l'attente en secondes."""
+    log.warning("Echec %s (essai %d/%d) : %s", key, attempt + 1, retries, _mask_secrets(exc))
+    return 2 ** attempt
 
 
 def _human(seconds: int | None) -> str:
@@ -162,11 +178,11 @@ class ApiCache:
                     self.save()
                     raise RateLimited(int(retry) if retry and str(retry).isdigit() else None) from exc
                 if status in (400, 401, 403, 404):
-                    log.warning("Echec client HTTP %s sur %s (pas de retry) : %s", status, key, exc)
+                    log.warning("Echec client HTTP %s sur %s (pas de retry) : %s", status, key, _mask_secrets(exc))
                     self.failures += 1
                     return stale_val if found else None
-                wait = 2 ** attempt
-                log.warning("Echec %s (essai %d/%d) : %s", key, attempt + 1, retries, exc)
+                wait = _log_retry(key, attempt, retries, exc)
+                # Attente croissante : 1, 2 puis 4 secondes
                 time.sleep(wait)
         self.failures += 1
         return stale_val if found else None

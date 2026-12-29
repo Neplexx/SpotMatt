@@ -31,10 +31,10 @@ L'application existe sous deux formes qui partagent la même logique :
 
 ## Fonctionnement
 
-1. **Crawl** : à partir de ton profil Spotify, SpotMatt récupère tes artistes/titres, puis explore les artistes liés (1er et 2ᵈ degré), enrichis par Last.fm.
+1. **Crawl** : à partir de ton profil Spotify, SpotMatt récupère tes artistes/titres, puis explore les artistes liés (1er et 2ᵈ degré), enrichis par Last.fm et Deezer (sans clé). Les artistes de départ changent à chaque crawl et le stock non noté est conservé.
 2. **Dataset** : tout est stocké localement dans `data/` (jamais publié sur Git).
-3. **Recommandations** : un mélange hybride (`hybrid_mixer`) fusionne les sources, filtre ce que tu connais déjà et ré-ordonne en temps réel via les arêtes du graphe (`edges`) et les préférences de langue.
-4. **Feedback** : chaque 👍/👎 ajuste les scores des artistes/genres similaires (matching exact Unicode) et masque les titres rejetés.
+3. **Recommandations** : une carte par artiste, avec 2 ou 3 titres **solo** pour l'évaluer, et environ 20 % d'exploration. Un mélange hybride (`hybrid_mixer`) fusionne les sources, filtre ce que tu connais déjà et ré-ordonne en temps réel via les arêtes du graphe (`edges`) et les préférences de langue.
+4. **Feedback** : chaque 👍/👎 ajuste les scores des artistes/genres similaires (matching exact Unicode), ainsi que le poids des artistes sources et des styles, et masque les titres rejetés. « Plus tard » met un artiste de côté pendant 14 jours.
 5. **Synchro PC ↔ téléphone** : deux modes complémentaires :
    - **Automatique (Cloud)** : via un **Gist secret GitHub** (fusion horodatée sans perte, gestion des suppressions).
    - **Manuelle / Hors-ligne** : via `dataset.enc` (chiffré sur GitHub Pages) et l'export/import `spotmatt_bundle.json` dans IndexedDB.
@@ -51,7 +51,7 @@ PC (Python)  ──dataset.enc / bundle──▶  PWA téléphone (hors-ligne)
 - **Node.js ≥ 20** et npm (uniquement pour la PWA)
 - **Git**
 - Un compte **Spotify** et une application développeur Spotify
-- (Optionnel) une clé API **Last.fm**
+- (Optionnel) une clé API **Last.fm** : si l'accès est refusé (« Pro Required »), Deezer fournit les artistes proches, les styles et la popularité, sans clé
 
 ## Installation
 
@@ -201,9 +201,8 @@ cd web && npm run check         # svelte-check / TypeScript
 
 ```
 SpotMatt/
-├── server.py              # API FastAPI & distribution PWA
 ├── server.py              # API FastAPI + service de web/build
-├── src/spotmatt/          # Logique métier (Spotify, Last.fm, mixer, feedback…)
+├── src/spotmatt/          # Logique métier (Spotify, Last.fm, Deezer, mixer, feedback…)
 ├── tests/                 # Tests pytest
 ├── scripts/               # Lanceur Windows (spotmatt://)
 ├── web/                   # PWA SvelteKit

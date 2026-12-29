@@ -2,10 +2,10 @@
 <html lang="fr">
 	<head>
 		<meta charset="utf-8" />
-		<title>SpotMatt Studio — Explorateur Musical</title>
+		<title>SpotMatt</title>
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="description" content="Explorateur de graphe collaboratif musical au 1er & 2e degré" />
-		<meta name="theme-color" content="#080507" />
+		<meta name="theme-color" content="#0f0d0f" />
 
 		<!-- PWA & iOS Safari meta tags -->
 		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
@@ -24,7 +24,10 @@
 		/>
 
 		<script>
-			if ('serviceWorker' in navigator) {
+			if ('serviceWorker' in navigator && location.port === '5173') {
+				// Développement : le cache hors-ligne servirait d'anciens fichiers
+				navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => r.unregister()));
+			} else if ('serviceWorker' in navigator) {
 				window.addEventListener('load', () => {
 					navigator.serviceWorker.register('%sveltekit.assets%/sw.js').catch((err) => {
 						console.log('SW registration error:', err);

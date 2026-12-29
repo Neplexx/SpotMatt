@@ -19,6 +19,8 @@
 			| 'star'
 			| 'chevron_down'
 			| 'check'
+			| 'clock'
+			| 'shuffle'
 			| 'power';
 		size?: number;
 		class?: string;
@@ -96,6 +98,15 @@
 		<path d="m6 9 6 6 6-6" />
 	{:else if name === 'check'}
 		<path d="M20 6 9 17l-5-5" />
+	{:else if name === 'clock'}
+		<circle cx="12" cy="12" r="9" />
+		<path d="M12 7v5l3 2" />
+	{:else if name === 'shuffle'}
+		<path d="M16 3h5v5" />
+		<path d="M4 20 21 3" />
+		<path d="M21 16v5h-5" />
+		<path d="m15 15 6 6" />
+		<path d="m4 4 5 5" />
 	{:else if name === 'power'}
 		<path d="M12 2v10" />
 		<path d="M18.4 6.6a9 9 0 1 1-12.77.04" />

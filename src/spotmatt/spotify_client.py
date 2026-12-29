@@ -1,3 +1,4 @@
+import requests
 import spotipy
 from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyOAuth
@@ -5,13 +6,13 @@ from spotipy.oauth2 import SpotifyOAuth
 load_dotenv()
 
 # Les permissions (scopes) nécessaires pour notre cahier des charges :
-SCOPES = " ".join([
-    "user-top-read",           # Lire tes Top Tracks (court et long terme)
-    "user-follow-read",        # Lire les artistes que tu suis (garde-fou doublons)
-    "user-library-read",       # Lire tes titres likés
-    "playlist-modify-private", # Créer une playlist privée
-    "playlist-modify-public",  # Créer une playlist publique
-])
+SCOPES = (
+    "user-top-read "           # Lire tes Top Tracks (court et long terme)
+    "user-follow-read "        # Lire les artistes que tu suis (garde-fou doublons)
+    "user-library-read "       # Lire tes titres likés
+    "playlist-modify-private " # Créer une playlist privée
+    "playlist-modify-public"   # Créer une playlist publique
+)
 
 
 def get_spotify_client() -> spotipy.Spotify:
@@ -150,7 +151,7 @@ def create_recommendation_playlist(sp: spotipy.Spotify, track_ids: list[str], na
             "me/playlists",
             payload={"name": name, "public": public, "description": description},
         )
-    except Exception:
+    except (spotipy.SpotifyException, requests.RequestException, KeyError):
         user_id = sp.current_user()["id"]
         playlist = sp.user_playlist_create(
             user=user_id,
@@ -165,7 +166,7 @@ def create_recommendation_playlist(sp: spotipy.Spotify, track_ids: list[str], na
         batch = track_ids[i : i + 100]
         try:
             sp.playlist_add_items(playlist_id=playlist_id, items=batch)
-        except Exception:
+        except (spotipy.SpotifyException, requests.RequestException):
             uris = [t if t.startswith("spotify:track:") else f"spotify:track:{t}" for t in batch]
             sp._post(f"playlists/{playlist_id}/items", payload={"uris": uris})
 

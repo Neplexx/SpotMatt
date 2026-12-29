@@ -4,10 +4,11 @@ import pandas as pd
 from spotmatt import config
 
 MODE_WEIGHTS: dict[str, dict[str, float]] = {
-    "balanced": {"graph": 0.45, "tags": 0.25, "affinity": 0.15, "recency": 0.10, "discovery": 0.05},
-    "close": {"graph": 0.55, "tags": 0.25, "affinity": 0.15, "recency": 0.05, "discovery": 0.00},
-    "gems": {"graph": 0.30, "tags": 0.25, "affinity": 0.15, "recency": 0.10, "discovery": 0.20},
+    "balanced": {"graph": 0.35, "tags": 0.20, "affinity": 0.30, "recency": 0.10, "discovery": 0.05},
+    "close": {"graph": 0.45, "tags": 0.20, "affinity": 0.30, "recency": 0.05, "discovery": 0.00},
+    "gems": {"graph": 0.20, "tags": 0.20, "affinity": 0.30, "recency": 0.10, "discovery": 0.20},
 }
+FEAT_PENALTY = 0.85  # un titre avec featuring permet moins bien d'évaluer l'artiste
 
 
 def _compute_hybrid_score(row: pd.Series, weights: dict[str, float]) -> float:
@@ -52,13 +53,14 @@ def fuse_and_filter_recommendations(
     collab_recs: pd.DataFrame | None = None,
     known_artists: set[str] | None = None,
     user_tracks: list[dict] | None = None,
-    min_popularity: int = 1,
+    min_popularity: int = 0,
     max_popularity: int = config.DEFAULT_MAX_POPULARITY,
     allowed_languages: list[str] | None = None,
     max_per_artist: int = 1,
     final_top_n: int = 30,
     mode: str = "balanced",
     diversify: bool = False,
+    solo_only: bool = False,
 ) -> pd.DataFrame:
     """
     Applique les filtres stricts et le classement hybride :
@@ -111,9 +113,11 @@ def fuse_and_filter_recommendations(
     filtered_df = filtered_df[~filtered_df["track_id"].isin(user_track_ids)]
     filtered_df = filtered_df[
         ~filtered_df["artist_list_clean"].apply(
-            lambda art_list: any(config.norm_name(art) in known_artists_norm for art in art_list)
+            lambda arts: (solo_only and len(arts) != 1) or any(config.norm_name(a) in known_artists_norm for a in arts)
         )
     ].copy()
+
+    # (les featurings sont déjà écartés ci-dessus si `solo_only`)
 
     if filtered_df.empty:
         return filtered_df
@@ -125,10 +129,19 @@ def fuse_and_filter_recommendations(
         filtered_df["hybrid_score"] = filtered_df.apply(lambda r: _compute_hybrid_score(r, weights), axis=1)
         sort_col = "hybrid_score"
     else:
-        filtered_df["hybrid_score"] = filtered_df["collab_score"]
-        sort_col = "collab_score"
+        filtered_df["hybrid_score"] = filtered_df["collab_score"].astype(float)
+        sort_col = "hybrid_score"
+    is_feat = filtered_df["artist_list_clean"].apply(len) > 1
+    filtered_df.loc[is_feat, "hybrid_score"] *= FEAT_PENALTY
 
-    filtered_df = filtered_df.sort_values(by=sort_col, ascending=False, kind="mergesort").reset_index(drop=True)
+    # À score égal : le plus populaire, puis le plus récent (tri stable, parité TS)
+    order = pd.DataFrame({"score": filtered_df[sort_col].astype(float)})
+    for col in [c for c in ("popularity", "release_year") if c in filtered_df.columns]:
+        order[col] = pd.to_numeric(filtered_df[col], errors="coerce").fillna(-1.0)
+    order["position"] = range(len(order))
+    ascending = [c == "position" for c in order.columns]
+    order = order.sort_values(by=list(order.columns), ascending=ascending)
+    filtered_df = filtered_df.iloc[order["position"].tolist()].reset_index(drop=True)
 
     # 5. Diversité des artistes dans la playlist finale (max_per_artist)
     # Préfère un titre solo (puis meilleur score / popularité / année) lorsqu'un artiste en possède,

@@ -1,7 +1,7 @@
 """Tests de parité stricte entre le moteur Python (`hybrid_mixer` / `feedback`) et TypeScript (`recommender.ts`)."""
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pandas as pd
 import pytest

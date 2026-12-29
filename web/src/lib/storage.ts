@@ -3,7 +3,7 @@
  * Permet à l'application de fonctionner 100% hors-ligne sur iPhone PWA avec un dataset complet.
  */
 import { get, set, del } from 'idb-keyval';
-import { mergeFeedbackStates, type Edge, type FeedbackState, type Track } from './recommender';
+import { completeFeedback, mergeFeedbackStates, type Edge, type FeedbackState, type Track } from './recommender';
 import { loadGistConfig, saveGistConfig } from './gistSync';
 
 export interface SpotMattBundle {
@@ -69,19 +69,11 @@ export async function saveFeedback(feedback: FeedbackState): Promise<void> {
 export async function loadFeedback(): Promise<FeedbackState> {
 	try {
 		const data = await get<FeedbackState>(KEYS.FEEDBACK);
-		if (data && typeof data === 'object') {
-			return {
-				liked: data.liked || {},
-				disliked: data.disliked || {},
-				history: Array.isArray(data.history) ? data.history : [],
-				updated_at: data.updated_at || {},
-				removed: data.removed || {}
-			};
-		}
+		if (data && typeof data === 'object') return completeFeedback(data);
 	} catch (e) {
 		console.warn('Erreur lecture feedback idb-keyval:', e);
 	}
-	return { liked: {}, disliked: {}, history: [], updated_at: {}, removed: {} };
+	return completeFeedback();
 }
 
 export async function saveProfileData(
@@ -168,13 +160,7 @@ export async function applyBundle(parsed: Partial<SpotMattBundle>, mergeFeedback
 
 	const dataset = parsed.dataset;
 	const edges = Array.isArray(parsed.edges) ? parsed.edges : [];
-	let feedback: FeedbackState = {
-		liked: parsed.feedback?.liked || {},
-		disliked: parsed.feedback?.disliked || {},
-		history: Array.isArray(parsed.feedback?.history) ? parsed.feedback.history : [],
-		updated_at: parsed.feedback?.updated_at || {},
-		removed: parsed.feedback?.removed || {}
-	};
+	let feedback: FeedbackState = completeFeedback(parsed.feedback);
 	if (mergeFeedback) {
 		// Fusion horodatée : l'état local prime en cas d'égalité
 		const local = await loadFeedback();

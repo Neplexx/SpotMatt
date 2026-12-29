@@ -30,6 +30,27 @@ export interface TrackVerdictEntry {
 	ts: number;
 }
 
+export interface ArtistVoteContext {
+	sources: string[];
+	tags: string[];
+	ts: number;
+}
+
+export interface SnoozeEntry {
+	until: number;
+	ts: number;
+}
+
+/** Un artiste à évaluer, avec les titres à écouter pour se faire un avis. */
+export interface ArtistCardData {
+	id: string;
+	name: string;
+	tracks: Track[];
+	score: number;
+	/** Vrai si l'artiste vient d'un voisinage encore peu noté (part d'exploration). */
+	explore: boolean;
+}
+
 export type RecommendationMode = 'balanced' | 'close' | 'gems';
 
 export interface FeedbackState {
@@ -38,6 +59,8 @@ export interface FeedbackState {
 	disliked: Record<string, string>; // artist_id -> artist_name (Bannir l'artiste)
 	liked_tracks?: Record<string, TrackVerdictEntry>;
 	disliked_tracks?: Record<string, TrackVerdictEntry>;
+	artist_votes?: Record<string, ArtistVoteContext>; // artist_id -> pourquoi il était proposé
+	snoozed?: Record<string, SnoozeEntry>; // artist_id -> « Plus tard »
 	shown_at?: Record<string, number>; // track_id -> epoch ms (décroissance 14 jours)
 	history: Array<Record<string, any>>;
 	updated_at?: Record<string, number>; // artist_id -> epoch ms
@@ -60,6 +83,25 @@ export interface FilterOptions {
 	user_tracks?: Array<{ track_id?: string; [key: string]: any }>;
 	mode?: RecommendationMode;
 	diversify?: boolean;
+	solo_only?: boolean;
+}
+
+/** Complète un état partiel (ancien format, bundle importé) sans jamais perdre une clé connue. */
+export function completeFeedback(state?: Partial<FeedbackState> | null): FeedbackState {
+	const s = state || {};
+	return {
+		version: 2,
+		liked: s.liked || {},
+		disliked: s.disliked || {},
+		liked_tracks: s.liked_tracks || {},
+		disliked_tracks: s.disliked_tracks || {},
+		artist_votes: s.artist_votes || {},
+		snoozed: s.snoozed || {},
+		shown_at: s.shown_at || {},
+		history: Array.isArray(s.history) ? s.history : [],
+		updated_at: s.updated_at || {},
+		removed: s.removed || {}
+	};
 }
 
 export function normName(text: string | null | undefined): string {
@@ -72,13 +114,29 @@ export function normName(text: string | null | undefined): string {
 		.replace(/\s+/g, ' ');
 }
 
+/** Nom normalisé d'une source, sans le suffixe « (2e degré) ». */
+export function normSource(text: string | null | undefined): string {
+	return normName(text).replace(/\(2e degre\)$/, '').trim();
+}
+
+const LIFT_STRENGTH = 3;
+
+/** Affinité 0..1 relative à ton taux moyen de 👍 : 0.5 = dans ta moyenne, ou inconnu. */
+function lift(likes: number, dislikes: number, prior: number): number {
+	const rate = (likes + LIFT_STRENGTH * prior) / (likes + dislikes + LIFT_STRENGTH);
+	return rate / (rate + prior);
+}
+
+/** Un titre avec featuring permet moins bien d'évaluer l'artiste. */
+const FEAT_PENALTY = 0.85;
+
 export const MODE_WEIGHTS: Record<
 	RecommendationMode,
 	{ graph: number; tags: number; affinity: number; recency: number; discovery: number }
 > = {
-	balanced: { graph: 0.45, tags: 0.25, affinity: 0.15, recency: 0.1, discovery: 0.05 },
-	close: { graph: 0.55, tags: 0.25, affinity: 0.15, recency: 0.05, discovery: 0.0 },
-	gems: { graph: 0.3, tags: 0.25, affinity: 0.15, recency: 0.1, discovery: 0.2 }
+	balanced: { graph: 0.35, tags: 0.2, affinity: 0.3, recency: 0.1, discovery: 0.05 },
+	close: { graph: 0.45, tags: 0.2, affinity: 0.3, recency: 0.05, discovery: 0.0 },
+	gems: { graph: 0.2, tags: 0.2, affinity: 0.3, recency: 0.1, discovery: 0.2 }
 };
 
 /**
@@ -105,8 +163,8 @@ export function cleanArtistIds(artistIdsStr: string | null | undefined): string[
 
 /**
  * Reproduit fidèlement `feedback.apply_feedback(df)` (v2) :
- * - Retire les artistes évalués au niveau artiste, les titres 👎 et exportés.
- * - Calcule l'affinité lissée de Laplace par source `(likes+1)/(likes+dislikes+2)`.
+ * - Retire les artistes évalués ou reportés, les titres 👎 et exportés.
+ * - Calcule l'affinité apprise par source et par style, relative au taux moyen de 👍 (voir `lift`).
  * - Utilise `sources` / `edges` directement (repli mot-entier sur `why` pour anciens CSV).
  * - Calcule `exposure_penalty` sur 14 jours sans plafonner `collab_score` à 1.0 avant tri.
  */
@@ -117,9 +175,13 @@ export function applyFeedback(
 ): Track[] {
 	if (!tracks || tracks.length === 0) return [];
 
+	const nowMs = Date.now();
 	const evaluatedIds = new Set([
 		...Object.keys(feedbackState.liked || {}),
-		...Object.keys(feedbackState.disliked || {})
+		...Object.keys(feedbackState.disliked || {}),
+		...Object.entries(feedbackState.snoozed || {})
+			.filter(([, s]) => (s?.until ?? 0) > nowMs)
+			.map(([id]) => id)
 	]);
 
 	const dislikedTracksMap = feedbackState.disliked_tracks || {};
@@ -155,31 +217,48 @@ export function applyFeedback(
 
 	const srcLikes = new Map<string, number>();
 	const srcDislikes = new Map<string, number>();
-	for (const entry of Object.values(likedTracksMap)) {
-		for (const s of entry?.sources || []) {
-			const sn = normName(s);
-			if (sn) srcLikes.set(sn, (srcLikes.get(sn) ?? 0) + 1);
+	const tagLikes = new Map<string, number>();
+	const tagDislikes = new Map<string, number>();
+	const countVote = (entry: { sources?: string[]; tags?: string[] } | undefined, liked: boolean) => {
+		const srcMap = liked ? srcLikes : srcDislikes;
+		const tagMap = liked ? tagLikes : tagDislikes;
+		for (const s of new Set((entry?.sources || []).map(normSource).filter(Boolean))) {
+			srcMap.set(s, (srcMap.get(s) ?? 0) + 1);
+		}
+		for (const t of new Set((entry?.tags || []).map((x) => normName(x)).filter(Boolean))) {
+			tagMap.set(t, (tagMap.get(t) ?? 0) + 1);
+		}
+	};
+	for (const entry of Object.values(likedTracksMap)) countVote(entry, true);
+	for (const entry of Object.values(dislikedTracksMap)) countVote(entry, false);
+
+	// Artistes 👎 dont le contexte est déjà compté : ne pas les recompter via les arêtes
+	const withContext = new Set<string>();
+	for (const [aid, entry] of Object.entries(feedbackState.artist_votes || {})) {
+		if (aid in (feedbackState.liked || {})) countVote(entry, true);
+		else if (aid in (feedbackState.disliked || {})) {
+			countVote(entry, false);
+			withContext.add(normName(feedbackState.disliked[aid]));
 		}
 	}
-	for (const entry of Object.values(dislikedTracksMap)) {
-		for (const s of entry?.sources || []) {
-			const sn = normName(s);
-			if (sn) srcDislikes.set(sn, (srcDislikes.get(sn) ?? 0) + 1);
-		}
-	}
+
+	const nLikes = Object.keys(feedbackState.liked || {}).length + Object.keys(likedTracksMap).length;
+	const nDislikes =
+		Object.keys(feedbackState.disliked || {}).length + Object.keys(dislikedTracksMap).length;
+	const prior = (nLikes + 1) / (nLikes + nDislikes + 2);
 
 	const edgesMap = new Map<string, Set<string>>();
 	const boostedSources = new Set<string>(likedNames);
 	if (edges && edges.length > 0) {
 		for (const edge of edges) {
-			const sn = normName(edge.source);
+			const sn = normSource(edge.source);
 			const an = normName(edge.artist);
 			if (!sn || !an) continue;
 			const sSet = edgesMap.get(an) ?? new Set<string>();
 			sSet.add(sn);
 			edgesMap.set(an, sSet);
 			if (likedNames.has(an)) boostedSources.add(sn);
-			if (dislikedNames.has(an)) srcDislikes.set(sn, (srcDislikes.get(sn) ?? 0) + 1);
+			if (dislikedNames.has(an) && !withContext.has(an)) srcDislikes.set(sn, (srcDislikes.get(sn) ?? 0) + 1);
 		}
 	}
 	for (const dName of dislikedNames) {
@@ -192,7 +271,6 @@ export function applyFeedback(
 	const dislikedRegexes = Array.from(dislikedNames).filter(Boolean).map((n) => [n, toArtistRegex(n)] as const);
 	const boostedRegexes = Array.from(boostedSources).filter(Boolean).map((n) => [n, toArtistRegex(n)] as const);
 
-	const nowMs = Date.now();
 	const decayWindowMs = 14 * 86400 * 1000;
 
 	return unratedTracks.map((t) => {
@@ -200,7 +278,7 @@ export function applyFeedback(
 		if (typeof t.sources === 'string' && t.sources.trim()) {
 			trackSources = t.sources
 				.split(';')
-				.map((s: string) => normName(s))
+				.map((s: string) => normSource(s))
 				.filter(Boolean);
 		} else if (edgesMap.size > 0 && t.artists) {
 			for (const a of String(t.artists).split(';')) {
@@ -213,14 +291,25 @@ export function applyFeedback(
 		const context = trackSources.length === 0 ? normName(`${t.why || ''} ${t.track_genre || ''}`) : '';
 
 		let aff = 0.5;
+		let evidence = 0;
 		if (srcSet.size > 0) {
 			let sum = 0;
-			for (const s of srcSet) {
+			for (const s of [...srcSet].sort()) {
 				const l = srcLikes.get(s) ?? 0;
 				const d = srcDislikes.get(s) ?? 0;
-				sum += (l + 1) / (l + d + 2);
+				sum += lift(l, d, prior);
+				evidence += l + d;
 			}
 			aff = sum / srcSet.size;
+		}
+		const trackTags =
+			typeof t.tags === 'string'
+				? [...new Set(t.tags.split(';').map((x: string) => normName(x)).filter(Boolean))].sort()
+				: [];
+		if (trackTags.length > 0) {
+			let sum = 0;
+			for (const tag of trackTags) sum += lift(tagLikes.get(tag) ?? 0, tagDislikes.get(tag) ?? 0, prior);
+			aff = 0.6 * aff + (0.4 * sum) / trackTags.length;
 		}
 
 		let multiplier = 1.0;
@@ -247,6 +336,7 @@ export function applyFeedback(
 			content_score: adjusted,
 			hybrid_score: adjusted,
 			affinity_score: +aff.toFixed(4),
+			evidence,
 			exposure_penalty: exposurePenalty
 		};
 	});
@@ -302,7 +392,7 @@ export function fuseAndFilterRecommendations(
 	if (!tracks || tracks.length === 0) return [];
 
 	const {
-		min_popularity = 1,
+		min_popularity = 0,
 		max_popularity = 100,
 		allowed_languages = null,
 		max_per_artist = 1,
@@ -310,7 +400,8 @@ export function fuseAndFilterRecommendations(
 		known_artists = new Set<string>(),
 		user_tracks = [],
 		mode = 'balanced',
-		diversify = false
+		diversify = false,
+		solo_only = false
 	} = options;
 
 	const knownSet = new Set<string>();
@@ -366,10 +457,12 @@ export function fuseAndFilterRecommendations(
 
 		const artistsClean = cleanArtistNames(t.artists);
 		if (artistsClean.some((art) => knownSet.has(art))) continue;
+		if (solo_only && artistsClean.length !== 1) continue;
 
-		const sortScore = useHybrid
+		const baseScore = useHybrid
 			? computeHybridScore(t, weights)
 			: Number(t.collab_score ?? 0);
+		const sortScore = artistsClean.length > 1 ? baseScore * FEAT_PENALTY : baseScore;
 		candidates.push({
 			track: { ...t, hybrid_score: sortScore },
 			artistListClean: artistsClean,
@@ -379,16 +472,22 @@ export function fuseAndFilterRecommendations(
 
 	if (candidates.length === 0) return [];
 
-	// 2. Tri stable décroissant par sortScore
-	candidates.sort((a, b) => b.sortScore - a.sortScore);
+	const numOrNeg = (v: unknown) => {
+		if (v == null || v === '') return -1;
+		const n = Number(v);
+		return isNaN(n) ? -1 : n;
+	};
+
+	// 2. Tri stable décroissant : score, puis popularité, puis année (parité Python)
+	candidates.sort(
+		(a, b) =>
+			b.sortScore - a.sortScore ||
+			numOrNeg(b.track.popularity) - numOrNeg(a.track.popularity) ||
+			numOrNeg(b.track.release_year) - numOrNeg(a.track.release_year)
+	);
 
 	// 3. Diversité : max_per_artist + solo-first + étalement sources
 	if (max_per_artist > 0) {
-		const numOrNeg = (v: unknown) => {
-			if (v == null || v === '') return -1;
-			const n = Number(v);
-			return isNaN(n) ? -1 : n;
-		};
 		const soloByArtist = new Map<string, number[]>();
 		for (let i = 0; i < candidates.length; i++) {
 			const arts = candidates[i].artistListClean;
@@ -467,6 +566,56 @@ export function fuseAndFilterRecommendations(
 	}
 
 	return candidates.slice(0, final_top_n).map((c) => c.track);
+}
+
+/** Part de la sélection réservée à des voisinages encore peu notés, pour ne pas tourner en rond. */
+const EXPLORE_SHARE = 0.2;
+
+/**
+ * Regroupe les titres recommandés par artiste à évaluer (`max_per_artist` titres chacun).
+ * `total` compte tous les artistes disponibles, au-delà de `final_top_n`.
+ */
+export function buildArtistCards(
+	tracks: Track[],
+	options: FilterOptions = {}
+): { cards: ArtistCardData[]; total: number } {
+	const wanted = options.final_top_n ?? 20;
+	const ranked = fuseAndFilterRecommendations(tracks, {
+		...options,
+		final_top_n: Math.max(1, tracks.length)
+	});
+
+	const byId = new Map<string, ArtistCardData & { evidence: number }>();
+	for (const t of ranked) {
+		const id = String(t.target_artist_id || cleanArtistIds(t.artist_ids)[0] || '');
+		if (!id) continue;
+		const existing = byId.get(id);
+		if (existing) {
+			existing.tracks.push(t);
+			continue;
+		}
+		byId.set(id, {
+			id,
+			name: String(t.target_artist || String(t.artists || '').split(';')[0]).trim(),
+			tracks: [t],
+			score: Number(t.hybrid_score ?? 0),
+			explore: false,
+			evidence: Number(t.evidence ?? 0)
+		});
+	}
+
+	const all = [...byId.values()];
+	if (all.length <= wanted) return { cards: all, total: all.length };
+
+	const nExplore = Math.floor(wanted * EXPLORE_SHARE);
+	const cards = all.slice(0, wanted - nExplore);
+	const leastRated = all
+		.slice(wanted - nExplore)
+		.sort((a, b) => a.evidence - b.evidence || b.score - a.score)
+		.slice(0, nExplore);
+	// Une carte d'exploration toutes les 5 cartes
+	leastRated.forEach((card, i) => cards.splice(i * 5 + 4, 0, { ...card, explore: true }));
+	return { cards, total: all.length };
 }
 
 function canonicalRecord(rec?: Record<string, unknown>): string {
@@ -550,11 +699,11 @@ export function mergeFeedbackStates(
 		return true;
 	});
 
-	const mergeTrackMap = (
-		locMap: Record<string, TrackVerdictEntry>,
-		remMap: Record<string, TrackVerdictEntry>
-	): Record<string, TrackVerdictEntry> => {
-		const out: Record<string, TrackVerdictEntry> = {};
+	const mergeTrackMap = <T extends { ts: number }>(
+		locMap: Record<string, T>,
+		remMap: Record<string, T>
+	): Record<string, T> => {
+		const out: Record<string, T> = {};
 		for (const tid of new Set([...Object.keys(locMap), ...Object.keys(remMap)])) {
 			const lv = locMap[tid];
 			const rv = remMap[tid];
@@ -580,6 +729,14 @@ export function mergeFeedbackStates(
 		}
 	}
 
+	// Le contexte d'un vote n'a de sens que si le vote existe encore
+	const mergedArtistVotes = Object.fromEntries(
+		Object.entries(mergeTrackMap(local.artist_votes || {}, remote.artist_votes || {})).filter(
+			([id]) => id in mergedLiked || id in mergedDisliked
+		)
+	);
+	const mergedSnoozed = mergeTrackMap(local.snoozed || {}, remote.snoozed || {});
+
 	const mergedShownAt: Record<string, number> = {};
 	const locShown = local.shown_at || {};
 	const remShown = remote.shown_at || {};
@@ -593,6 +750,8 @@ export function mergeFeedbackStates(
 		disliked: mergedDisliked,
 		liked_tracks: mergedLikedTracks,
 		disliked_tracks: mergedDislikedTracks,
+		artist_votes: mergedArtistVotes,
+		snoozed: mergedSnoozed,
 		shown_at: mergedShownAt,
 		history: mergedHistory,
 		updated_at: mergedUpdatedAt,
@@ -604,6 +763,8 @@ export function mergeFeedbackStates(
 		canonicalRecord(merged.disliked) !== canonicalRecord(remote.disliked) ||
 		canonicalRecord(merged.liked_tracks) !== canonicalRecord(remote.liked_tracks) ||
 		canonicalRecord(merged.disliked_tracks) !== canonicalRecord(remote.disliked_tracks) ||
+		canonicalRecord(merged.artist_votes) !== canonicalRecord(remote.artist_votes) ||
+		canonicalRecord(merged.snoozed) !== canonicalRecord(remote.snoozed) ||
 		canonicalRecord(merged.shown_at) !== canonicalRecord(remote.shown_at) ||
 		canonicalRecord(merged.removed) !== canonicalRecord(remote.removed) ||
 		merged.history.length !== (remote.history || []).length;

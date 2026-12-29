@@ -9,57 +9,23 @@ export function isSoloTrack(track: Track): boolean {
 	return artists.length <= 1;
 }
 
-/** Transforme une raison technique ("3 connexion(s) : X (featuring/release)") en phrase lisible. */
-export function formatReason(track: Track): string {
-	const rawSources =
-		typeof track.sources === 'string' && track.sources.trim()
-			? track.sources
-					.split(';')
-					.map((s: string) => s.trim())
-					.filter(Boolean)
-			: [];
-
-	if (rawSources.length > 0) {
-		const top = rawSources.slice(0, 2);
-		if (top.length === 1) return `Parce que vous écoutez ${top[0]}.`;
-		return `Parce que vous écoutez ${top[0]} et ${top[1]}.`;
-	}
-
-	const why = String(track.why || '');
-	if (!why) return 'Découverte liée à votre bibliothèque.';
-
-	const afterColon = why.includes(':') ? why.split(':').slice(1).join(':') : why;
-	const names = afterColon
-		.split(',')
-		.map((part) => part.replace(/\([^)]*\)/g, '').trim())
-		.filter(Boolean)
-		.slice(0, 2);
-
-	if (names.length === 1) return `Parce que vous écoutez ${names[0]}.`;
-	if (names.length >= 2) return `Parce que vous écoutez ${names[0]} et ${names[1]}.`;
-	return why;
+/** Une ligne courte pour situer l'artiste : « Via Ziak, Selug · rap », ou « Exploration · rap ». */
+export function formatContext(track: Track, explore = false): string {
+	const names = extractSources(track)
+		.slice(0, 2)
+		.map((s) => s.replace(/\s*\(2e degré\)$/, ''));
+	const origin = explore ? 'Exploration' : names.length > 0 ? `Via ${names.join(', ')}` : '';
+	return [origin, ...extractTags(track, 1)].filter(Boolean).join(' · ');
 }
 
-/** Remplace un faux pourcentage relatif par un libellé clair. */
-export function formatAffinityLabel(
-	score: number,
-	maxScore: number
-): { label: string; tone: 'high' | 'mid' | 'low' } {
-	if (!maxScore || maxScore <= 0) return { label: 'Exploration', tone: 'low' };
-	const ratio = score / maxScore;
-	if (ratio >= 0.78) return { label: 'Très proche', tone: 'high' };
-	if (ratio >= 0.5) return { label: 'Proche', tone: 'mid' };
-	return { label: 'Exploration', tone: 'low' };
-}
-
-/** Retourne les tags lisibles (max 2) pour affichage discret. */
-export function extractTags(track: Track): string[] {
+/** Retourne les tags lisibles (2 par défaut, pour un affichage discret). */
+export function extractTags(track: Track, max = 2): string[] {
 	if (typeof track.tags === 'string' && track.tags.trim()) {
 		return track.tags
 			.split(';')
 			.map((t: string) => t.trim())
 			.filter(Boolean)
-			.slice(0, 2);
+			.slice(0, max);
 	}
 	const genre = String(track.track_genre || '');
 	const m = genre.match(/^\[([^\]]+)\]/);

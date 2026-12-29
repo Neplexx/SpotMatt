@@ -1,46 +1,67 @@
 """SpotMatt API Backend (FastAPI).
 
-API légère réutilisant fidèlement la logique de `app.py` et du package `src/spotmatt/`.
+API légère exposant le moteur du package `src/spotmatt/` pour la PWA SvelteKit.
 Supporte le fonctionnement Hybride :
 - Mode connecté PC : crawl, recommandations, feedback, création de playlists Spotify.
 - Mode export bundle : génère `spotmatt_bundle.json` pour la PWA iOS autonome.
 """
 from __future__ import annotations
 
-from datetime import datetime
 import json
+import logging
 import os
-from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, List, Optional
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any
 
+import pandas as pd
+import requests
+import spotipy
+import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-import pandas as pd
 from pydantic import BaseModel
-import uvicorn
 
 # Injection du chemin `src/` pour les modules internes
 ROOT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT_DIR / "src"))
 
-from spotmatt import config, feedback  # noqa: E402
-from spotmatt.api_cache import RateLimited  # noqa: E402
-from spotmatt.data_loader import AVAILABLE_LANGUAGES, load_custom_api_dataset  # noqa: E402
-from spotmatt.dataset_builder import build_custom_api_dataset  # noqa: E402
-from spotmatt.hybrid_mixer import fuse_and_filter_recommendations  # noqa: E402
-from spotmatt.spotify_client import (  # noqa: E402
+from spotmatt import config, feedback
+from spotmatt.api_cache import RateLimited
+from spotmatt.data_loader import AVAILABLE_LANGUAGES, load_custom_api_dataset
+from spotmatt.dataset_builder import build_custom_api_dataset, load_crawl_state
+from spotmatt.hybrid_mixer import fuse_and_filter_recommendations
+from spotmatt.spotify_client import (
     create_recommendation_playlist,
     get_known_artists,
     get_spotify_client,
     get_user_top_tracks,
 )
 
-app = FastAPI(title="SpotMatt Studio API", version="1.0.0")
+log = logging.getLogger("spotmatt.server")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """Si SPOTMATT_IDLE_EXIT=<secondes> : arrête le serveur quand plus aucune page ne le sollicite."""
+    idle = int(os.getenv("SPOTMATT_IDLE_EXIT", "0") or 0)
+    if idle > 0:
+        def watch() -> None:
+            while True:
+                time.sleep(10)
+                if not STATE["is_crawling"] and time.time() - LAST_SEEN["t"] > idle:
+                    os._exit(0)
+
+        threading.Thread(target=watch, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="SpotMatt Studio API", version="1.0.0", lifespan=_lifespan)
 
 ALLOWED_ORIGINS = [
     "https://neplexx.github.io",
@@ -69,26 +90,8 @@ async def allow_private_network(request, call_next):
 LAST_SEEN = {"t": time.time()}
 
 
-@app.on_event("startup")
-def _start_idle_watchdog() -> None:
-    """Si SPOTMATT_IDLE_EXIT=<secondes> : arrête le serveur quand plus aucune page ne le sollicite."""
-    idle = int(os.getenv("SPOTMATT_IDLE_EXIT", "0") or 0)
-    if idle <= 0:
-        return
-
-    def watch() -> None:
-        import time as _t
-
-        while True:
-            _t.sleep(10)
-            if not STATE["is_crawling"] and _t.time() - LAST_SEEN["t"] > idle:
-                os._exit(0)
-
-    threading.Thread(target=watch, daemon=True).start()
-
-
 # ---------------------------------------------------------------------------
-# État Global en Mémoire (calqué sur app.py)
+# État Global en Mémoire
 # ---------------------------------------------------------------------------
 STATE: dict[str, Any] = {
     "df_custom": pd.DataFrame(),
@@ -125,7 +128,8 @@ def fetch_spotify_profile(saved_tracks_limit: int = config.DEFAULT_PROFILE_SAVED
             encoding="utf-8",
         )
         return me, user_tracks, known_artists
-    except Exception:
+    except (OSError, ValueError, RuntimeError, spotipy.SpotifyException, requests.RequestException) as exc:
+        log.warning("Profil Spotify indisponible, repli sur le cache local : %s", exc)
         if config.PROFILE_CACHE_FILE.exists():
             saved = json.loads(config.PROFILE_CACHE_FILE.read_text(encoding="utf-8"))
             return saved.get("me", {}), saved.get("user_tracks", []), set(saved.get("known_artists", []))
@@ -138,12 +142,12 @@ def _refresh_live_profile_and_gist() -> None:
         STATE["me"] = me
         STATE["user_tracks"] = user_tracks
         STATE["known_artists"] = known_artists
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError, spotipy.SpotifyException, requests.RequestException) as exc:
+        log.debug("Actualisation profil en arrière-plan ignorée : %s", exc)
     try:
         feedback.sync_gist(bundle=get_bundle())
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        log.debug("Synchro Gist en arrière-plan ignorée : %s", exc)
 
 
 def ensure_initial_data() -> None:
@@ -159,8 +163,8 @@ def ensure_initial_data() -> None:
             STATE["loaded"] = True
             threading.Thread(target=_refresh_live_profile_and_gist, daemon=True).start()
             return
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("Cache profil illisible, rechargement depuis Spotify : %s", exc)
     me, user_tracks, known_artists = fetch_spotify_profile(saved_tracks_limit=config.DEFAULT_PROFILE_SAVED_TRACKS_LIMIT)
     STATE["me"] = me
     STATE["user_tracks"] = user_tracks
@@ -168,8 +172,8 @@ def ensure_initial_data() -> None:
     STATE["loaded"] = True
     try:
         feedback.sync_gist(bundle=get_bundle())
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        log.debug("Synchro Gist initiale ignorée : %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +183,8 @@ class VerdictRequest(BaseModel):
     artist_id: str
     artist_name: str
     liked: bool
+    sources: list[str] = []
+    tags: list[str] = []
 
 
 class DeleteVerdictRequest(BaseModel):
@@ -199,6 +205,8 @@ class MergeFeedbackRequest(BaseModel):
     disliked: dict[str, str] = {}
     liked_tracks: dict[str, Any] = {}
     disliked_tracks: dict[str, Any] = {}
+    artist_votes: dict[str, Any] = {}
+    snoozed: dict[str, Any] = {}
     shown_at: dict[str, int | float] = {}
     history: list[dict[str, Any]] = []
     updated_at: dict[str, int | float] = {}
@@ -243,6 +251,7 @@ def get_status() -> dict[str, Any]:
         "liked_count": len(liked),
         "disliked_count": len(disliked),
         "has_lastfm": has_lastfm,
+        "lastfm_error": load_crawl_state().get("lastfm_error"),
         "is_crawling": STATE["is_crawling"],
         "crawl_progress": STATE["crawl_progress"],
         "crawl_status": STATE["crawl_status"],
@@ -260,7 +269,7 @@ def _clean_record(rec: dict[str, Any]) -> dict[str, Any]:
         else:
             try:
                 cleaned[k] = None if pd.isna(v) else v
-            except Exception:
+            except (TypeError, ValueError):
                 cleaned[k] = v
     return cleaned
 
@@ -279,7 +288,7 @@ def get_bundle() -> dict[str, Any]:
             cols = [c for c in ("source", "artist", "weight") if c in edges_df.columns]
             if cols:
                 edges_records = [_clean_record(r) for r in edges_df[cols].to_dict(orient="records")]
-        except Exception:
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
             edges_records = []
 
     bundle: dict[str, Any] = {
@@ -290,7 +299,7 @@ def get_bundle() -> dict[str, Any]:
         "feedback": fb_state,
         "profile": STATE["me"],
         "user_tracks": STATE["user_tracks"],
-        "known_artists": sorted(list(STATE["known_artists"])),
+        "known_artists": sorted(STATE["known_artists"]),
     }
     return bundle
 
@@ -309,27 +318,28 @@ def _load_edges_cached() -> pd.DataFrame:
         try:
             _EDGES_CACHE["df"] = pd.read_csv(config.EDGES_CSV)
             _EDGES_CACHE["mtime"] = mtime
-        except Exception:
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
             return pd.DataFrame()
     return _EDGES_CACHE["df"]
 
 
 @app.get("/api/recommendations")
 def get_recommendations(
-    min_pop: int = 1,
+    min_pop: int = 0,
     max_pop: int = config.DEFAULT_MAX_POPULARITY,
     max_per_artist: int = 1,
     final_top_n: int = 30,
     mode: str = "balanced",
     diversify: bool = False,
-    languages: Optional[List[str]] = Query(default=None),
+    solo_only: bool = True,
+    languages: Annotated[list[str] | None, Query()] = None,
 ) -> dict[str, Any]:
     ensure_initial_data()
     df = STATE["df_custom"]
     if df.empty:
         return {"tracks": [], "count": 0}
 
-    valid_langs: Optional[list[str]] = None
+    valid_langs: list[str] | None = None
     if languages is not None and isinstance(languages, (list, set, tuple)):
         valid_langs = list(languages)
 
@@ -345,6 +355,7 @@ def get_recommendations(
         final_top_n=final_top_n,
         mode=mode,
         diversify=diversify,
+        solo_only=solo_only,
     )
 
     records = [_clean_record(r) for r in final_recs.to_dict(orient="records")] if not final_recs.empty else []
@@ -377,7 +388,7 @@ def get_feedback() -> dict[str, Any]:
 
 @app.post("/api/feedback")
 def post_verdict(req: VerdictRequest) -> dict[str, Any]:
-    feedback.record_verdict(req.artist_id, req.artist_name, liked=req.liked)
+    feedback.record_verdict(req.artist_id, req.artist_name, liked=req.liked, sources=req.sources, tags=req.tags)
     return {
         "status": "ok",
         "liked": feedback.liked_seeds(),
@@ -437,8 +448,8 @@ def export_playlist(req: PlaylistRequest) -> dict[str, Any]:
         )
         feedback.record_playlist(req.track_ids)
         return {"status": "ok", "url": url}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except (OSError, ValueError, RuntimeError, KeyError, spotipy.SpotifyException, requests.RequestException) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -463,10 +474,10 @@ def _crawler_worker(degree2: bool, min_year: int) -> None:
         STATE["df_custom"] = load_custom_api_dataset()
         STATE["crawl_status"] = f"✨ Dataset mis à jour ({len(STATE['df_custom'])} titres) !"
         STATE["crawl_progress"] = 1.0
-    except RateLimited:
+    except RateLimited as exc:
         STATE["df_custom"] = load_custom_api_dataset()
-        STATE["crawl_status"] = f"⏳ Limite Spotify atteinte — {len(STATE['df_custom'])} titres en cache."
-    except Exception as exc:
+        STATE["crawl_status"] = f"⏳ {exc} Tes {len(STATE['df_custom'])} titres restent disponibles."
+    except (OSError, ValueError, RuntimeError, KeyError, spotipy.SpotifyException, requests.RequestException) as exc:
         STATE["crawl_status"] = f"❌ Erreur crawl : {exc}"
     finally:
         with crawl_lock:

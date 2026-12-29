@@ -1,6 +1,6 @@
 """Tests unitaires pour l'API backend FastAPI SpotMatt (server.py)."""
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -169,3 +169,36 @@ def test_server_feedback_merge():
     assert test_id not in [aid for aid, _ in res_removed["liked"]]
     assert test_id not in [aid for aid, _ in res_removed["disliked"]]
     assert test_id in res_removed["state"]["removed"]
+
+
+def test_server_recommendations_solo_only_toggle():
+    solo_recs = server.get_recommendations(min_pop=0, max_pop=100, solo_only=True)
+    assert [t["track_id"] for t in solo_recs["tracks"]] == ["t1"]
+
+    all_recs = server.get_recommendations(min_pop=0, max_pop=100, solo_only=False)
+    assert {t["track_id"] for t in all_recs["tracks"]} == {"t1", "t2"}
+
+
+def test_server_track_verdict_and_extended_merge():
+    res = server.post_track_verdict(
+        server.TrackVerdictRequest(
+            track_id="t1",
+            liked=False,
+            artist_ids=["idA"],
+            sources=["Src1"],
+            tags=["rap"],
+        )
+    )
+    assert res["status"] == "ok"
+    assert "t1" in res["state"]["disliked_tracks"]
+
+    merge_req = server.MergeFeedbackRequest(
+        liked={"idX": "ArtX"},
+        artist_votes={"idX": {"sources": ["Src2"], "tags": ["pop"], "ts": 1000}},
+        snoozed={"idS": {"until": 9999999999999, "ts": 1000}},
+        updated_at={"idX": 1000},
+    )
+    merged = server.post_merge_feedback(merge_req)
+    assert "idX" in merged["state"]["artist_votes"]
+    assert "idS" in merged["state"]["snoozed"]
+

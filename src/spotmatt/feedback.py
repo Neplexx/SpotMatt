@@ -15,6 +15,8 @@ from spotmatt import config
 
 _lock = threading.RLock()
 
+LIFT_STRENGTH = 3.0  # nombre de votes « virtuels » : plus c'est haut, plus l'apprentissage est prudent
+
 
 def _default_state() -> dict:
     return {
@@ -23,6 +25,8 @@ def _default_state() -> dict:
         "disliked": {},
         "liked_tracks": {},
         "disliked_tracks": {},
+        "artist_votes": {},  # artist_id -> {sources, tags, ts} : contexte du vote, conservé entre les crawls
+        "snoozed": {},  # artist_id -> {until, ts} : « Plus tard »
         "shown_at": {},
         "history": [],
         "updated_at": {},
@@ -32,19 +36,10 @@ def _default_state() -> dict:
 
 def _load() -> dict:
     with _lock:
+        state = _default_state()
         if config.FEEDBACK_FILE.exists():
-            data = json.loads(config.FEEDBACK_FILE.read_text(encoding="utf-8"))
-            data.setdefault("version", 2)
-            data.setdefault("liked", {})
-            data.setdefault("disliked", {})
-            data.setdefault("liked_tracks", {})
-            data.setdefault("disliked_tracks", {})
-            data.setdefault("shown_at", {})
-            data.setdefault("history", [])
-            data.setdefault("updated_at", {})
-            data.setdefault("removed", {})
-            return data
-        return _default_state()
+            state.update(json.loads(config.FEEDBACK_FILE.read_text(encoding="utf-8")))
+        return state
 
 
 def _save(state: dict) -> None:
@@ -55,16 +50,47 @@ def _save(state: dict) -> None:
         tmp.replace(config.FEEDBACK_FILE)
 
 
-def record_verdict(artist_id: str, artist_name: str, liked: bool) -> None:
-    """👍 : l'artiste devient une graine du crawler. 👎 : il est banni des résultats."""
+def record_verdict(
+    artist_id: str,
+    artist_name: str,
+    liked: bool,
+    sources: list[str] | None = None,
+    tags: list[str] | None = None,
+) -> None:
+    """👍 : l'artiste devient une graine du crawler. 👎 : il est banni des résultats.
+    `sources` et `tags` mémorisent POURQUOI il était proposé : c'est ce qui permet d'apprendre."""
     with _lock:
         state = _load()
         now = int(time.time() * 1000)
         state["liked" if liked else "disliked"][artist_id] = artist_name
         state["disliked" if liked else "liked"].pop(artist_id, None)
-        state.setdefault("updated_at", {})[artist_id] = now
-        state.setdefault("removed", {}).pop(artist_id, None)
+        if sources or tags:
+            state["artist_votes"][artist_id] = {"sources": sources or [], "tags": tags or [], "ts": now}
+        state["updated_at"][artist_id] = now
+        state["removed"].pop(artist_id, None)
         _save(state)
+
+
+def backfill_artist_votes(contexts: dict[str, dict]) -> int:
+    """Complète les anciens votes d'artistes enregistrés sans contexte ({id: {sources, tags}})."""
+    with _lock:
+        state = _load()
+        added = 0
+        for aid, ctx in contexts.items():
+            if aid not in state["liked"] and aid not in state["disliked"]:
+                continue
+            if aid in state["artist_votes"] or not (ctx.get("sources") or ctx.get("tags")):
+                continue
+            # ts=0 : un vrai vote, daté, sera toujours prioritaire à la fusion
+            state["artist_votes"][aid] = {
+                "sources": list(ctx.get("sources") or []),
+                "tags": list(ctx.get("tags") or []),
+                "ts": 0,
+            }
+            added += 1
+        if added:
+            _save(state)
+        return added
 
 
 def remove_verdict(artist_id: str) -> None:
@@ -74,8 +100,9 @@ def remove_verdict(artist_id: str) -> None:
         now = int(time.time() * 1000)
         state["liked"].pop(artist_id, None)
         state["disliked"].pop(artist_id, None)
-        state.setdefault("removed", {})[artist_id] = now
-        state.setdefault("updated_at", {})[artist_id] = now
+        state["artist_votes"].pop(artist_id, None)
+        state["removed"][artist_id] = now
+        state["updated_at"][artist_id] = now
         _save(state)
 
 
@@ -91,12 +118,11 @@ def record_track_verdict(
     - 👎 titre : masque ce titre et pénalise légèrement ses sources (sans bannir l'artiste)."""
     with _lock:
         state = _load()
-        now = int(time.time() * 1000)
         entry = {
             "artist_ids": artist_ids or [],
             "sources": sources or [],
             "tags": tags or [],
-            "ts": now,
+            "ts": int(time.time() * 1000),
         }
         state["liked_tracks" if liked else "disliked_tracks"][track_id] = entry
         state["disliked_tracks" if liked else "liked_tracks"].pop(track_id, None)
@@ -110,10 +136,7 @@ def mark_tracks_shown(track_ids: list[str]) -> None:
     with _lock:
         state = _load()
         now = int(time.time() * 1000)
-        shown = state.setdefault("shown_at", {})
-        for tid in track_ids:
-            if tid:
-                shown[tid] = now
+        state["shown_at"].update({tid: now for tid in track_ids if tid})
         _save(state)
 
 
@@ -135,78 +158,110 @@ def disliked_artists() -> list[tuple[str, str]]:
 def _extract_sources(row: pd.Series) -> list[str]:
     raw_src = row.get("sources")
     if isinstance(raw_src, str) and raw_src.strip():
-        return [config.norm_name(s) for s in raw_src.split(";") if s.strip()]
+        return [config.norm_source(s) for s in raw_src.split(";") if s.strip()]
     return []
 
 
+def _extract_tags(row: pd.Series) -> list[str]:
+    raw_tags = row.get("tags")
+    if isinstance(raw_tags, str):
+        return sorted({config.norm_name(t) for t in raw_tags.split(";")} - {""})
+    return []
+
+
+def _vote_counts(state: dict) -> tuple[dict[str, int], dict[str, int], dict[str, int], dict[str, int], float]:
+    """Compte les 👍/👎 (artistes et titres) par source et par style.
+    Retourne (sources 👍, sources 👎, styles 👍, styles 👎, taux global de 👍 lissé)."""
+    src_l: dict[str, int] = {}
+    src_d: dict[str, int] = {}
+    tag_l: dict[str, int] = {}
+    tag_d: dict[str, int] = {}
+    liked, disliked = state["liked"], state["disliked"]
+    liked_tracks, disliked_tracks = state["liked_tracks"], state["disliked_tracks"]
+
+    entries = [(e, True) for e in liked_tracks.values()] + [(e, False) for e in disliked_tracks.values()]
+    entries += [(e, aid in liked) for aid, e in state["artist_votes"].items() if aid in liked or aid in disliked]
+    for entry, is_like in entries:
+        if not isinstance(entry, dict):
+            continue
+        src_map, tag_map = (src_l, tag_l) if is_like else (src_d, tag_d)
+        for s in {config.norm_source(x) for x in entry.get("sources") or []} - {""}:
+            src_map[s] = src_map.get(s, 0) + 1
+        for t in {config.norm_name(x) for x in entry.get("tags") or []} - {""}:
+            tag_map[t] = tag_map.get(t, 0) + 1
+
+    n_likes = len(liked) + len(liked_tracks)
+    n_total = n_likes + len(disliked) + len(disliked_tracks)
+    return src_l, src_d, tag_l, tag_d, (n_likes + 1) / (n_total + 2)
+
+
+def _lift(likes: int, dislikes: int, prior: float) -> float:
+    """Affinité 0..1 relative à ton taux moyen de 👍 : 0.5 = dans ta moyenne, ou inconnu.
+    Sans cette comparaison, un style que tu notes souvent serait toujours jugé pire qu'un style inconnu."""
+    rate = (likes + LIFT_STRENGTH * prior) / (likes + dislikes + LIFT_STRENGTH)
+    return rate / (rate + prior)
+
+
+def learned_source_affinity() -> dict[str, float]:
+    """Affinité apprise de chaque source (0..1), utilisée par le crawler pour pondérer ses graines."""
+    src_l, src_d, _, _, prior = _vote_counts(_load())
+    return {s: _lift(src_l.get(s, 0), src_d.get(s, 0), prior) for s in set(src_l) | set(src_d)}
+
+
 def apply_feedback(df: pd.DataFrame, edges_df: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Retire les artistes bannis/évalués au niveau artiste, les titres 👎 et exportés,
-    puis calcule l'affinité apprise lissée de Laplace `(likes+1)/(likes+dislikes+2)` et ajuste le score."""
+    """Retire les artistes évalués ou reportés, les titres 👎 et exportés,
+    puis calcule l'affinité apprise (sources et styles, voir `_lift`) et ajuste le score."""
     if df.empty:
         return df
     state = _load()
-    evaluated_ids = set(state.get("disliked", {})) | set(state.get("liked", {}))
-    disliked_track_ids = set((state.get("disliked_tracks") or {}).keys())
+    now_ms = time.time() * 1000
+    hidden_ids = set(state["disliked"]) | set(state["liked"])
+    hidden_ids |= {a for a, s in state["snoozed"].items() if isinstance(s, dict) and float(s.get("until", 0)) > now_ms}
     seen_tracks = {
         t
-        for h in state.get("history", [])
+        for h in state["history"]
         if isinstance(h, dict)
         for t in h.get("track_ids", [])
-    } | disliked_track_ids
-    has_eval_artist = df["artist_ids"].fillna("").astype(str).apply(
-        lambda s: any(a.strip() in evaluated_ids for a in s.split(";") if a.strip())
+    } | set(state["disliked_tracks"])
+    has_hidden_artist = df["artist_ids"].fillna("").astype(str).apply(
+        lambda s: any(a.strip() in hidden_ids for a in s.split(";") if a.strip())
     )
-    mask = ~df["track_id"].isin(seen_tracks) & ~has_eval_artist
-    out = df[mask].reset_index(drop=True)
+    out = df[~df["track_id"].isin(seen_tracks) & ~has_hidden_artist].reset_index(drop=True)
 
     if out.empty or "collab_score" not in out.columns:
         return out
 
     liked_names = {config.norm_name(n) for n in state["liked"].values() if n and str(n).strip()}
     disliked_names = {config.norm_name(n) for n in state["disliked"].values() if n and str(n).strip()}
-    liked_tracks = state.get("liked_tracks") or {}
-    disliked_tracks = state.get("disliked_tracks") or {}
-    shown_at = state.get("shown_at") or {}
+    shown_at = state["shown_at"]
 
-    # Compteurs Laplace par source (artistes + titres)
-    src_likes: dict[str, int] = {}
-    src_dislikes: dict[str, int] = {}
-
-    for _, entry in liked_tracks.items():
-        for s in entry.get("sources", []) if isinstance(entry, dict) else []:
-            sn = config.norm_name(s)
-            if sn:
-                src_likes[sn] = src_likes.get(sn, 0) + 1
-    for _, entry in disliked_tracks.items():
-        for s in entry.get("sources", []) if isinstance(entry, dict) else []:
-            sn = config.norm_name(s)
-            if sn:
-                src_dislikes[sn] = src_dislikes.get(sn, 0) + 1
+    # Compteurs par source et par style (artistes + titres)
+    src_likes, src_dislikes, tag_likes, tag_dislikes, prior = _vote_counts(state)
+    # Artistes 👎 dont le contexte est déjà compté : ne pas les recompter via les arêtes
+    with_context = {config.norm_name(state["disliked"][a]) for a in state["artist_votes"] if a in state["disliked"]}
 
     # Chargement des arêtes du graphe (prioritaire sur la regex `why`)
     edges_map: dict[str, set[str]] = {}
     if edges_df is None and config.EDGES_CSV.exists():
         try:
             edges_df = pd.read_csv(config.EDGES_CSV)
-        except Exception:
+        except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
             edges_df = None
 
     boosted_sources = set(liked_names)
     if edges_df is not None and not edges_df.empty and {"source", "artist"}.issubset(edges_df.columns):
         for s_raw, a_raw in zip(edges_df["source"], edges_df["artist"]):
-            sn = config.norm_name(s_raw)
+            sn = config.norm_source(s_raw)
             an = config.norm_name(a_raw)
             if sn and an:
                 edges_map.setdefault(an, set()).add(sn)
                 if an in liked_names:
                     boosted_sources.add(sn)
-                if an in disliked_names:
+                if an in disliked_names and an not in with_context:
                     src_dislikes[sn] = src_dislikes.get(sn, 0) + 1
     boosted_sources -= disliked_names
 
-    now_ms = time.time() * 1000
     decay_window_ms = 14 * 86400 * 1000
-
     affinities: list[float] = []
     penalties: list[float] = []
     multipliers: list[float] = []
@@ -220,28 +275,24 @@ def apply_feedback(df: pd.DataFrame, edges_df: pd.DataFrame | None = None) -> pd
         if not track_sources and edges_map and "artists" in row:
             for a_raw in str(row.get("artists", "")).split(";"):
                 track_sources.extend(edges_map.get(config.norm_name(a_raw), ()))
+        src_set = set(track_sources)
 
         # Contexte texte uniquement en repli si la colonne `sources` est absente (compatibilité anciens CSV)
-        context_text = (
-            config.norm_name(f"{row.get('why', '')} {row.get('track_genre', '')}")
-            if not track_sources
-            else ""
-        )
+        context_text = "" if src_set else config.norm_name(f"{row.get('why', '')} {row.get('track_genre', '')}")
 
-        # Calcul affinité de Laplace (0..1, neutre = 0.5)
-        if track_sources:
-            aff_vals = [
-                (src_likes.get(s, 0) + 1) / (src_likes.get(s, 0) + src_dislikes.get(s, 0) + 2)
-                for s in set(track_sources)
-            ]
-            aff = sum(aff_vals) / len(aff_vals)
-        else:
-            aff = 0.5
+        # Affinité apprise (0..1, neutre = 0.5) : sources, puis styles s'ils sont connus
+        aff = 0.5
+        if src_set:
+            lifts = [_lift(src_likes.get(s, 0), src_dislikes.get(s, 0), prior) for s in sorted(src_set)]
+            aff = sum(lifts) / len(lifts)
+        track_tags = _extract_tags(row)
+        if track_tags:
+            lifts = [_lift(tag_likes.get(t, 0), tag_dislikes.get(t, 0), prior) for t in track_tags]
+            aff = 0.6 * aff + 0.4 * sum(lifts) / len(lifts)
         affinities.append(round(aff, 4))
 
         # Multiplicateur temps réel (compatibilité branches 👍/👎)
         mult = 1.0
-        src_set = set(track_sources)
         for d_name in disliked_names:
             if d_name in src_set or (context_text and _word_match(d_name, context_text)):
                 mult *= 0.70
@@ -261,9 +312,22 @@ def apply_feedback(df: pd.DataFrame, edges_df: pd.DataFrame | None = None) -> pd
     out["affinity_score"] = affinities
     out["exposure_penalty"] = penalties
     # Sans plafonnement à 1.0 avant tri final
-    out["collab_score"] = (out["collab_score"].astype(float) * pd.Series(multipliers, index=out.index)).clip(lower=0.0).round(4)
+    adjusted = out["collab_score"].astype(float) * pd.Series(multipliers, index=out.index)
+    out["collab_score"] = adjusted.clip(lower=0.0).round(4)
     if "content_score" in out.columns:
         out["content_score"] = out["collab_score"]
+    return out
+
+
+def _merge_by_ts(loc_map: dict, rem_map: dict) -> dict:
+    """Fusionne deux dictionnaires d'entrées datées : la plus récente gagne, le local en cas d'égalité."""
+    out: dict = {}
+    for key in set(loc_map) | set(rem_map):
+        lv, rv = loc_map.get(key), rem_map.get(key)
+        if isinstance(lv, dict) and isinstance(rv, dict):
+            out[key] = lv if float(lv.get("ts", 0)) >= float(rv.get("ts", 0)) else rv
+        else:
+            out[key] = lv or rv
     return out
 
 
@@ -271,15 +335,11 @@ def merge_feedback(incoming: dict) -> dict:
     """Fusionne un état de feedback distant (Gist / PWA) avec l'état local par horodatage."""
     with _lock:
         state = _load()
-        loc_liked = state.get("liked", {}) or {}
-        loc_disliked = state.get("disliked", {}) or {}
-        loc_removed = state.get("removed", {}) or {}
-        loc_updated = state.get("updated_at", {}) or {}
-
-        rem_liked = incoming.get("liked", {}) or {}
-        rem_disliked = incoming.get("disliked", {}) or {}
-        rem_removed = incoming.get("removed", {}) or {}
-        rem_updated = incoming.get("updated_at", {}) or {}
+        remote = {**_default_state(), **{k: v for k, v in incoming.items() if v}}
+        loc_liked, loc_disliked = state["liked"], state["disliked"]
+        loc_removed, loc_updated = state["removed"], state["updated_at"]
+        rem_liked, rem_disliked = remote["liked"], remote["disliked"]
+        rem_removed, rem_updated = remote["removed"], remote["updated_at"]
 
         liked: dict[str, str] = {}
         disliked: dict[str, str] = {}
@@ -322,7 +382,7 @@ def merge_feedback(incoming: dict) -> dict:
 
         seen = set()
         history = []
-        for h in (incoming.get("history", []) + state.get("history", [])):
+        for h in remote["history"] + state["history"]:
             if isinstance(h, dict):
                 key = json.dumps(h, sort_keys=True)
                 if key not in seen:
@@ -331,23 +391,8 @@ def merge_feedback(incoming: dict) -> dict:
             else:
                 history.append(h)
 
-        def _merge_track_map(loc_map: dict, rem_map: dict) -> dict:
-            out_map: dict = {}
-            for tid in set(loc_map) | set(rem_map):
-                lv = loc_map.get(tid)
-                rv = rem_map.get(tid)
-                if lv and not rv:
-                    out_map[tid] = lv
-                elif rv and not lv:
-                    out_map[tid] = rv
-                elif isinstance(lv, dict) and isinstance(rv, dict):
-                    out_map[tid] = lv if float(lv.get("ts", 0)) >= float(rv.get("ts", 0)) else rv
-                else:
-                    out_map[tid] = lv or rv
-            return out_map
-
-        liked_tracks = _merge_track_map(state.get("liked_tracks") or {}, incoming.get("liked_tracks") or {})
-        disliked_tracks = _merge_track_map(state.get("disliked_tracks") or {}, incoming.get("disliked_tracks") or {})
+        liked_tracks = _merge_by_ts(state["liked_tracks"], remote["liked_tracks"])
+        disliked_tracks = _merge_by_ts(state["disliked_tracks"], remote["disliked_tracks"])
         # Si un même track_id est dans les deux, le plus récent gagne
         for tid in set(liked_tracks) & set(disliked_tracks):
             if float(liked_tracks[tid].get("ts", 0)) >= float(disliked_tracks[tid].get("ts", 0)):
@@ -355,9 +400,12 @@ def merge_feedback(incoming: dict) -> dict:
             else:
                 liked_tracks.pop(tid, None)
 
+        # Le contexte d'un vote n'a de sens que si le vote existe encore
+        votes = _merge_by_ts(state["artist_votes"], remote["artist_votes"])
+        artist_votes = {aid: v for aid, v in votes.items() if aid in liked or aid in disliked}
+
         shown_at: dict[str, int] = {}
-        loc_shown = state.get("shown_at") or {}
-        rem_shown = incoming.get("shown_at") or {}
+        loc_shown, rem_shown = state["shown_at"], remote["shown_at"]
         for tid in set(loc_shown) | set(rem_shown):
             shown_at[tid] = int(max(float(loc_shown.get(tid, 0)), float(rem_shown.get(tid, 0))))
 
@@ -367,6 +415,8 @@ def merge_feedback(incoming: dict) -> dict:
             "disliked": disliked,
             "liked_tracks": liked_tracks,
             "disliked_tracks": disliked_tracks,
+            "artist_votes": artist_votes,
+            "snoozed": _merge_by_ts(state["snoozed"], remote["snoozed"]),
             "shown_at": shown_at,
             "history": history,
             "updated_at": updated_at,
@@ -405,11 +455,10 @@ def sync_gist(
             merged = merge_feedback(remote_state) if remote_state else _load()
 
             patch_files: dict[str, dict[str, str]] = {}
+            compared = ("liked", "disliked", "removed", "liked_tracks", "disliked_tracks", "artist_votes", "snoozed")
             if (
                 not content
-                or merged.get("liked") != (remote_state.get("liked") or {})
-                or merged.get("disliked") != (remote_state.get("disliked") or {})
-                or merged.get("removed") != (remote_state.get("removed") or {})
+                or any((merged.get(k) or {}) != (remote_state.get(k) or {}) for k in compared)
                 or len(merged.get("history", [])) != len(remote_state.get("history") or [])
             ):
                 patch_files["spotmatt_feedback.json"] = {
@@ -456,7 +505,6 @@ def sync_gist(
                 with urllib.request.urlopen(patch_req, timeout=15):
                     pass
             return merged
-    except Exception as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         print(f"[SpotMatt] Erreur synchro Gist Python: {e}")
     return _load()
-
